@@ -1,0 +1,5 @@
+std = "roblox"
+# Use the committed roblox.yml (regenerate with `selene generate-roblox-std`).
+roblox-std-source = "pinned"
+# Lune tests use @lune/* requires that the Roblox std does not know about.
+exclude = ["tests/**"]

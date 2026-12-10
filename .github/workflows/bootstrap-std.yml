@@ -1,0 +1,43 @@
+name: Bootstrap selene roblox.yml
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rokit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
+
+      - name: Install Selene
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: rokit install --no-trust-check
+
+      - name: Generate roblox.yml
+        run: selene generate-roblox-std
+
+      - name: Commit roblox.yml
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add roblox.yml
+          if git diff --cached --quiet; then
+            echo "roblox.yml unchanged."
+            exit 0
+          fi
+          git commit -m "Generate selene roblox.yml"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
