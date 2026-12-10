@@ -19,6 +19,7 @@ local PITCH = math.rad(56) -- downward tilt from horizontal
 local MARGIN = 0.06 -- fraction of viewport on each edge
 local SEARCH_ITERATIONS = 40
 local CENTERING_PASSES = 6
+local POCKET_WALL = 0.3 -- matches TableView's pocket wall thickness
 
 local TableCamera = {}
 
@@ -39,6 +40,11 @@ local function solveLocalCFrame(viewport: Vector2, cfg: Config): CFrame
 		for _, sz in { -1, 1 } do
 			table.insert(points, Vector3.new(sx * outerW, 0, sz * outerL))
 			table.insert(points, Vector3.new(sx * outerW, cfg.railHeight, sz * outerL))
+			-- Shallow goal pockets poke slightly past the end rails.
+			local pocketX = sx * (cfg.goalWidth * 0.5 + POCKET_WALL)
+			local pocketZ = sz * (cfg.length * 0.5 + cfg.goalPocketDepth + POCKET_WALL)
+			table.insert(points, Vector3.new(pocketX, 0, pocketZ))
+			table.insert(points, Vector3.new(pocketX, cfg.railHeight * 0.6, pocketZ))
 		end
 	end
 

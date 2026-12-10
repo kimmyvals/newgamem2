@@ -1,10 +1,12 @@
 --!strict
--- Client entry: Session 1 solo wall-rally prototype.
+-- Client entry: Session 2 first-to-7 match vs one Medium bot (client-local).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local StarterGui = game:GetService("StarterGui")
 
+local BotBrain = require(ReplicatedStorage.Shared.Sim.BotBrain)
+local MatchRules = require(ReplicatedStorage.Shared.Sim.MatchRules)
 local TableConfig = require(ReplicatedStorage.Shared.Sim.TableConfig)
 local TableSim = require(ReplicatedStorage.Shared.Sim.TableSim)
 local LocalRunner = require(script.LocalRunner)
@@ -34,12 +36,13 @@ end)
 local tableCFrame = CFrame.new(0, TableConfig.surfaceY, 0)
 
 TableView.applyLighting()
-local state = TableSim.createState(TableConfig)
+local match = MatchRules.createMatch(TableConfig)
+local bot = BotBrain.create(BotBrain.DefaultProfile, os.time())
 local view = TableView.new(tableCFrame, TableConfig)
 local camera = TableCamera.new(tableCFrame, TableConfig)
 local input = TableInput.new(tableCFrame, TableConfig)
 
--- Minimal top-right dev HUD
+-- Minimal top-right dev HUD (right margin only, no cards)
 local MONO = Enum.Font.RobotoMono
 local HUD_WIDTH = 132
 local ROW_HEIGHT = 30
@@ -90,6 +93,31 @@ local function makeButton(name: string, text: string, order: number): TextButton
 	return button
 end
 
+local TEXT_COLOR = Color3.fromRGB(235, 240, 245)
+
+local function toHex(color: Color3): string
+	return color:ToHex()
+end
+
+local scoreLabel = Instance.new("TextLabel")
+scoreLabel.Name = "ScoreReadout"
+scoreLabel.LayoutOrder = 0
+scoreLabel.Size = UDim2.fromOffset(HUD_WIDTH, 26)
+scoreLabel.BackgroundTransparency = 1
+scoreLabel.Font = MONO
+scoreLabel.TextSize = 20
+scoreLabel.TextColor3 = TEXT_COLOR
+scoreLabel.TextXAlignment = Enum.TextXAlignment.Right
+scoreLabel.RichText = true
+scoreLabel.Parent = panel
+
+local P1_HEX = toHex(TableView.sideColor(1))
+local P2_HEX = toHex(TableView.sideColor(2))
+local function scoreText(p1: number, p2: number): string
+	return string.format('<font color="#%s">%d</font> - <font color="#%s">%d</font>', P1_HEX, p1, P2_HEX, p2)
+end
+scoreLabel.Text = scoreText(0, 0)
+
 local function modeText(): string
 	return "MODE: " .. input.getMode()
 end
@@ -109,28 +137,62 @@ speedLabel.TextXAlignment = Enum.TextXAlignment.Right
 speedLabel.Text = "SPD 00"
 speedLabel.Parent = panel
 
+-- Shown only once the match is over, directly below SPD.
+local resultLabel = Instance.new("TextLabel")
+resultLabel.Name = "ResultReadout"
+resultLabel.LayoutOrder = 4
+resultLabel.Size = UDim2.fromOffset(HUD_WIDTH, 22)
+resultLabel.BackgroundTransparency = 1
+resultLabel.Font = MONO
+resultLabel.TextSize = 15
+resultLabel.TextColor3 = TEXT_COLOR
+resultLabel.TextXAlignment = Enum.TextXAlignment.Right
+resultLabel.Text = ""
+resultLabel.Visible = false
+resultLabel.Parent = panel
+
+local rematchButton = makeButton("RematchButton", "REMATCH", 5)
+rematchButton.Visible = false
+
 modeButton.Activated:Connect(function()
 	input.setMode(if input.getMode() == "DIRECT" then "PAD" else "DIRECT")
 	modeButton.Text = modeText()
 end)
 
-resetButton.Activated:Connect(function()
-	TableSim.resetPuck(state)
-end)
+local function restartMatch()
+	MatchRules.resetMatch(match)
+end
+
+resetButton.Activated:Connect(restartMatch)
+rematchButton.Activated:Connect(restartMatch)
 
 gui.Parent = player:WaitForChild("PlayerGui")
 
 local shownSpeed = -1
+local shownP1, shownP2 = 0, 0
+local shownOver = false
 LocalRunner.start({
-	state = state,
+	match = match,
 	input = input,
+	bot = bot,
 	view = view,
 	camera = camera,
-	onFrame = function(simState: TableSim.SimState)
-		local speed = math.floor(TableSim.puckSpeed(simState) + 0.5)
+	onFrame = function(matchState: MatchRules.MatchState)
+		local speed = math.floor(TableSim.puckSpeed(matchState.sim) + 0.5)
 		if speed ~= shownSpeed then
 			shownSpeed = speed
 			speedLabel.Text = string.format("SPD %02d", speed)
+		end
+		if matchState.p1Score ~= shownP1 or matchState.p2Score ~= shownP2 then
+			shownP1, shownP2 = matchState.p1Score, matchState.p2Score
+			scoreLabel.Text = scoreText(shownP1, shownP2)
+		end
+		local over = matchState.phase == "matchOver"
+		if over ~= shownOver then
+			shownOver = over
+			resultLabel.Text = if matchState.winner == 1 then "WIN" else "LOSS"
+			resultLabel.Visible = over
+			rematchButton.Visible = over
 		end
 	end,
 })

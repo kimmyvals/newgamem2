@@ -1,7 +1,10 @@
 --!strict
--- Headless invariant tests for the pure 2D sim. Run: lune run tests/sim.luau
+-- Headless invariant tests for the pure sim, match rules and bot.
+-- Run: lune run tests/sim.luau
 local process = require("@lune/process")
 
+local BotBrain = require("../src/shared/Sim/BotBrain")
+local MatchRules = require("../src/shared/Sim/MatchRules")
 local TableConfig = require("../src/shared/Sim/TableConfig")
 local TableSim = require("../src/shared/Sim/TableSim")
 
@@ -9,9 +12,13 @@ type Config = TableSim.Config
 type SimState = TableSim.SimState
 type MalletInput = TableSim.MalletInput
 type SimEvent = TableSim.SimEvent
+type MatchEvent = MatchRules.MatchEvent
 
 local DT = TableConfig.substepDt
 local CONTACT = TableConfig.puckRadius + TableConfig.malletRadius
+local HALF_W = TableConfig.width * 0.5
+local HALF_L = TableConfig.length * 0.5
+local GOAL_HALF = TableConfig.goalWidth * 0.5
 local EPS = 1e-6
 
 local function direct(x: number, z: number): MalletInput
@@ -49,27 +56,82 @@ local function firstEvent(events: { SimEvent }, kind: string): SimEvent?
 	return nil
 end
 
+local function hasMatchEvent(events: { MatchEvent }, kind: string): MatchEvent?
+	for _, event in events do
+		if event.kind == kind then
+			return event
+		end
+	end
+	return nil
+end
+
+local function distance(ax: number, az: number, bx: number, bz: number): number
+	return math.sqrt((ax - bx) ^ 2 + (az - bz) ^ 2)
+end
+
 local function assertInvariants(state: SimState, label: string)
 	local cfg = state.config
-	local maxX = cfg.width * 0.5 - cfg.puckRadius + EPS
-	local maxZ = cfg.length * 0.5 - cfg.puckRadius + EPS
 	check(finite(state.puckX) and finite(state.puckZ), label .. ": puck position not finite")
 	check(finite(state.puckVX) and finite(state.puckVZ), label .. ": puck velocity not finite")
-	check(math.abs(state.puckX) <= maxX, `{label}: puck x out of bounds ({state.puckX})`)
-	check(math.abs(state.puckZ) <= maxZ, `{label}: puck z out of bounds ({state.puckZ})`)
+	check(
+		TableSim.isPuckInBounds(cfg, state.puckX, state.puckZ, 1e-4),
+		`{label}: puck out of bounds ({state.puckX}, {state.puckZ})`
+	)
 	local speed = TableSim.puckSpeed(state)
 	check(speed <= cfg.maxPuckSpeed + 1e-3, `{label}: puck speed {speed} exceeds max`)
 	for _, m in state.mallets do
 		check(finite(m.x) and finite(m.z), label .. ": mallet position not finite")
-		check(m.x >= m.minX - EPS and m.x <= m.maxX + EPS, `{label}: mallet {m.side} x out of bounds ({m.x})`)
-		check(m.z >= m.minZ - EPS and m.z <= m.maxZ + EPS, `{label}: mallet {m.side} z out of bounds ({m.z})`)
+		check(TableSim.isMalletInBounds(cfg, m, 1e-4), `{label}: mallet {m.side} out of bounds ({m.x}, {m.z})`)
+		check(math.abs(m.z) <= HALF_L - cfg.malletRadius + 1e-4, `{label}: mallet {m.side} past goal line`)
 	end
+end
+
+-- Park the p2 mallet out of the way at its home.
+local P2_HOME = direct(0, -12)
+
+-- Drive mallet 1 along a straight line at `speed` toward -Z (or along a
+-- direction) until the first malletHit; returns the puck speed a few steps later.
+local function swipe(
+	state: SimState,
+	startX: number,
+	startZ: number,
+	dirX: number,
+	dirZ: number,
+	speed: number
+): SimEvent?
+	local tx, tz = startX, startZ
+	for _ = 1, 30 do
+		TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+	end
+	local hit: SimEvent? = nil
+	for _ = 1, 240 do
+		tx += dirX * speed * DT
+		tz += dirZ * speed * DT
+		local events = TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+		hit = firstEvent(events, "malletHit")
+		if hit then
+			break
+		end
+	end
+	if hit then
+		-- Keep following through a few steps: no re-hit may stack speed.
+		for _ = 1, 6 do
+			tx += dirX * speed * DT
+			tz += dirZ * speed * DT
+			TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+		end
+	end
+	return hit
 end
 
 local tests: { { name: string, fn: () -> () } } = {}
 local function test(name: string, fn: () -> ())
 	table.insert(tests, { name = name, fn = fn })
 end
+
+----------------------------------------------------------------------------
+-- 1. Tunneling & real-life speed curve
+----------------------------------------------------------------------------
 
 test("no tunneling: max-speed head-on strike reverses puck", function()
 	local state = TableSim.createState()
@@ -79,7 +141,7 @@ test("no tunneling: max-speed head-on strike reverses puck", function()
 
 	local hit = false
 	for _ = 1, 120 do
-		local events = TableSim.step(state, direct(0, 0), nil, DT)
+		local events = TableSim.step(state, direct(0, 0), P2_HOME, DT)
 		check(state.puckZ < mallet.z, `puck tunneled through mallet (puck z {state.puckZ}, mallet z {mallet.z})`)
 		if firstEvent(events, "malletHit") then
 			hit = true
@@ -90,17 +152,349 @@ test("no tunneling: max-speed head-on strike reverses puck", function()
 	check(state.puckVZ < 0, `puck velocity not reversed (vz {state.puckVZ})`)
 
 	for _ = 1, 6 do
-		TableSim.step(state, direct(0, 0), nil, DT)
-		local dx, dz = state.puckX - mallet.x, state.puckZ - mallet.z
-		check(math.sqrt(dx * dx + dz * dz) >= CONTACT - 1e-4, "puck overlaps mallet after strike")
+		TableSim.step(state, direct(0, 0), P2_HOME, DT)
+		check(distance(state.puckX, state.puckZ, mallet.x, mallet.z) >= CONTACT - 1e-4, "puck overlaps mallet after strike")
 	end
 	assertInvariants(state, "tunneling")
 end)
 
-test("stress: 10,000 randomized steps keep invariants", function()
+test("speed curve: 32 swipe into a stationary puck leaves at 44-54", function()
+	local state = TableSim.createState()
+	state.puckX, state.puckZ = 0, 6
+	local hit = swipe(state, 0, 12, 0, -1, 32)
+	check(hit ~= nil, "swipe never hit the puck")
+	local speed = TableSim.puckSpeed(state)
+	check(speed >= 44 and speed <= 54, `swipe exit speed {speed} outside 44-54`)
+	check(state.puckVZ < 0, "swipe did not drive the puck forward")
+	assertInvariants(state, "swipe")
+end)
+
+test("speed curve: stationary block vs a 50 shot rebounds below 25", function()
+	local state = TableSim.createState()
+	state.puckX, state.puckZ = 0, 4
+	state.puckVX, state.puckVZ = 0, 50
+	local hit: SimEvent? = nil
+	for _ = 1, 240 do
+		hit = firstEvent(TableSim.step(state, direct(0, 12), P2_HOME, DT), "malletHit")
+		if hit then
+			break
+		end
+	end
+	check(hit ~= nil, "shot never reached the mallet")
+	local speed = TableSim.puckSpeed(state)
+	check(speed < 25, `block rebound too lively ({speed})`)
+	check(state.puckVZ < 0, "blocked puck did not rebound")
+end)
+
+test("speed curve: pushing a 25 puck at 35 leaves near 38-44 (no doubling)", function()
+	local state = TableSim.createState()
+	-- Get the mallet moving at a steady 35 before the puck is in reach.
+	local tx, tz = 0, 14
+	for _ = 1, 30 do
+		TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+	end
+	state.puckX, state.puckZ = 0, 10.5
+	state.puckVX, state.puckVZ = 0, -25
+	local hits = 0
+	for _ = 1, 60 do
+		tz -= 35 * DT
+		local events = TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+		if firstEvent(events, "malletHit") then
+			hits += 1
+		end
+		if hits > 0 and state.puckZ < 4 then
+			break
+		end
+	end
+	check(hits > 0, "follow-through never caught the puck")
+	local speed = TableSim.puckSpeed(state)
+	check(speed >= 38 and speed <= 44, `follow-through exit speed {speed} outside 38-44`)
+end)
+
+test("speed curve: diagonal swipe imparts tangential cut velocity", function()
+	local state = TableSim.createState()
+	state.puckX, state.puckZ = 0, 6
+	local dirX, dirZ = 0.6, -0.8
+	-- Line up so the mallet center passes straight through the puck center.
+	local startX, startZ = -dirX * 6, 6 - dirZ * 6
+	local hit = swipe(state, startX, startZ, dirX, dirZ, 30)
+	check(hit ~= nil, "diagonal swipe never hit")
+	check(state.puckVX > 5, `diagonal swipe gave no +X velocity ({state.puckVX})`)
+	check(state.puckVZ < 0, "diagonal swipe did not drive forward")
+
+	-- Off-center straight swipe: the tangential transfer is what bends it.
+	local s2 = TableSim.createState()
+	s2.puckX, s2.puckZ = 0, 6
+	local ref = TableSim.createState()
+	ref.puckX, ref.puckZ = 0, 6
+	check(swipe(s2, -2, 12, 0.3, -1, 32) ~= nil, "cut swipe missed")
+	check(swipe(ref, 0, 12, 0, -1, 32) ~= nil, "straight swipe missed")
+	check(math.abs(ref.puckVX) < 1e-3, "straight swipe should not bend")
+	check(s2.puckVX > 1, `cut swipe imparted no tangential velocity ({s2.puckVX})`)
+end)
+
+----------------------------------------------------------------------------
+-- 2. Chamfered corners & hard-blocker pinch
+----------------------------------------------------------------------------
+
+test("corner pinch: driving into a puck pinned in a 45° corner never pops it", function()
+	local cfg = TableConfig
+	local limit = HALF_W + HALF_L - cfg.cornerChamfer - cfg.puckRadius * math.sqrt(2)
+	local approaches = {
+		{ 8, 16 }, -- straight into the corner bisector
+		{ 12, 13 }, -- along the side wall
+		{ 4, 20 }, -- along the end wall
+	}
+	for ai, target in approaches do
+		local state = TableSim.createState()
+		-- Puck sitting where the chamfer meets the side wall.
+		local px = HALF_W - cfg.puckRadius
+		state.puckX, state.puckZ = px, limit - px
+		local mallet = state.mallets[1]
+		local lastX, lastZ = state.puckX, state.puckZ
+		for i = 1, 360 do
+			TableSim.step(state, direct(target[1], target[2]), P2_HOME, DT)
+			local label = `corner {ai} step {i}`
+			assertInvariants(state, label)
+			-- Never pushed into/through the mallet: at most a hair of overlap
+			-- (with bounded per-step motion the puck cannot hop across it).
+			local gap = distance(state.puckX, state.puckZ, mallet.x, mallet.z)
+			check(gap >= CONTACT - 0.05, `{label}: puck forced into the mallet (gap {gap})`)
+			-- No teleport: bounded per-step displacement.
+			local moved = distance(state.puckX, state.puckZ, lastX, lastZ)
+			check(moved <= cfg.maxPuckSpeed * DT + 1e-3, `{label}: puck teleported {moved}`)
+			lastX, lastZ = state.puckX, state.puckZ
+		end
+	end
+end)
+
+test("rail pinch: mallet pinning puck against side rail slides it, never through", function()
+	local state = TableSim.createState()
+	local cfg = state.config
+	local wallX = HALF_W - cfg.puckRadius
+	local startZ = 8
+	state.puckX, state.puckZ = wallX, startZ
+	local mallet = state.mallets[1]
+
+	local maxDisplacement = 0
+	local lastZ = startZ
+	for i = 1, 240 do
+		TableSim.step(state, direct(cfg.width, startZ), P2_HOME, DT)
+		assertInvariants(state, `pinch step {i}`)
+		local gap = distance(state.puckX, state.puckZ, mallet.x, mallet.z)
+		check(gap >= CONTACT - 0.05, `pinch step {i}: puck forced into the mallet (gap {gap})`)
+		check(math.abs(state.puckZ - lastZ) <= cfg.maxPuckSpeed * DT + 1e-3, `pinch step {i}: puck teleported`)
+		lastZ = state.puckZ
+		maxDisplacement = math.max(maxDisplacement, math.abs(state.puckZ - startZ))
+	end
+	check(distance(state.puckX, state.puckZ, mallet.x, mallet.z) >= CONTACT - 1e-3, "puck still overlapping mallet")
+	check(maxDisplacement > 0.5, `puck froze in pinch (max displacement {maxDisplacement})`)
+end)
+
+test("50/50: both mallets hitting a center puck separate it laterally", function()
+	local state = TableSim.createState()
+	state.puckX, state.puckZ = 0, 0
+	local m1, m2 = state.mallets[1], state.mallets[2]
+	local hitSides: { [number]: boolean } = {}
+	for i = 1, 240 do
+		local events = TableSim.step(state, direct(0, 0), direct(0, 0), DT)
+		for _, event in events do
+			if event.kind == "malletHit" and event.side then
+				hitSides[event.side] = true
+			end
+		end
+		assertInvariants(state, `50/50 step {i}`)
+	end
+	check(hitSides[1] == true and hitSides[2] == true, "both mallets should contact the puck")
+	check(distance(state.puckX, state.puckZ, m1.x, m1.z) >= CONTACT - 0.05, "puck crushed into mallet 1")
+	check(distance(state.puckX, state.puckZ, m2.x, m2.z) >= CONTACT - 0.05, "puck crushed into mallet 2")
+end)
+
+test("mallets stay inside the goal line and chamfers", function()
+	local state = TableSim.createState()
+	for _, target in { { 0, 40 }, { 20, 20 }, { -20, 20 }, { 0, -40 } } do
+		for _ = 1, 120 do
+			TableSim.step(state, direct(target[1], target[2]), direct(target[1], -target[2]), DT)
+			assertInvariants(state, "mallet clamp")
+		end
+	end
+	local m = state.mallets[1]
+	TableSim.step(state, pad(0, 50), nil, DT)
+	check(m.targetZ <= HALF_L - TableConfig.malletRadius + EPS, "pad target escaped goal line")
+end)
+
+----------------------------------------------------------------------------
+-- 3. Goalposts & goal shockwave lifecycle
+----------------------------------------------------------------------------
+
+test("goalpost: edge shot ricochets off the post without scoring or snagging", function()
+	local state = TableSim.createState()
+	state.mallets[2].active = true
+	-- Center just inside the mouth corridor: only the post vertex can stop it.
+	local postOffset = -0.1
+	state.puckX, state.puckZ = GOAL_HALF + postOffset, -10
+	state.puckVX, state.puckVZ = 0, -40
+	local postHit = false
+	for i = 1, 120 do
+		local events = TableSim.step(state, direct(0, 12), direct(-5, -3), DT)
+		check(firstEvent(events, "goal") == nil, "edge shot counted as a goal")
+		assertInvariants(state, `post step {i}`)
+		if firstEvent(events, "wallHit") and not postHit then
+			postHit = true
+			check(state.puckVZ > 0, "post did not send the puck back out")
+			check(state.puckVX < 0, "post ricochet went the wrong way")
+			check(TableSim.puckSpeed(state) > 20, "puck snagged on the post")
+		end
+	end
+	check(postHit, "puck never touched the post")
+	check(math.abs(state.puckZ) <= HALF_L - TableConfig.puckRadius + 1e-3, "puck ended up inside the goal")
+end)
+
+test("goal: puck through the -Z mouth scores for p1, shockwave, serve on z < 0", function()
+	local match = MatchRules.createMatch()
+	local sim = match.sim
+	check(match.phase == "kickoff" and sim.puckHeld, "match should open with a held kickoff")
+	for _ = 1, math.ceil(0.8 / DT) do
+		MatchRules.step(match, nil, nil, DT)
+	end
+	check(match.phase == "playing", "kickoff never released")
+
+	sim.puckX, sim.puckZ = 0.5, -9
+	sim.puckVX, sim.puckVZ = 0, -40
+	local m1, m2 = sim.mallets[1], sim.mallets[2]
+	local scored = false
+	local m1x, m1z, m2x, m2z = 0, 0, 0, 0
+	for _ = 1, 240 do
+		local _, events = MatchRules.step(match, nil, direct(-6, -8), DT)
+		local goal = hasMatchEvent(events, "goalScored")
+		if goal then
+			scored = true
+			check(goal.scorer == 1, "wrong scorer")
+			check(goal.goalZ == -HALF_L, "shockwave origin should be the -Z goal mouth")
+			m1x, m1z, m2x, m2z = m1.x, m1.z, m2.x, m2.z
+			break
+		end
+	end
+	check(scored, "goal never registered")
+	check(match.p1Score == 1 and match.p2Score == 0, `score should be 1 - 0 ({match.p1Score} - {match.p2Score})`)
+	check(match.phase == "goalPause", "goal did not enter goalPause")
+	check(sim.shockwaveTimer > 0, "shockwave not running")
+
+	-- Input is overridden: try to pull both mallets toward the scored goal.
+	for _ = 1, math.ceil(0.8 / DT) do
+		MatchRules.step(match, direct(0, 1), direct(0, -15), DT)
+		assertInvariants(sim, "shockwave")
+		check(match.phase == "goalPause", "goalPause ended early")
+	end
+	local origin = -HALF_L
+	local d1 = distance(m1.x, m1.z, m1x, m1z)
+	local d2 = distance(m2.x, m2.z, m2x, m2z)
+	check(d1 > 0.5 and d2 > 0.5, `shockwave displacement too small ({d1}, {d2})`)
+	check(math.abs(m1.z - origin) > math.abs(m1z - origin), "p1 mallet not blasted away from the goal")
+	check(math.abs(m2.z - origin) > math.abs(m2z - origin), "p2 mallet not blasted away from the goal")
+	check(TableSim.isPuckInBounds(sim.config, sim.puckX, sim.puckZ, 1e-4) and sim.puckZ < -HALF_L, "puck left the pocket")
+
+	local kicked = false
+	for _ = 1, math.ceil(0.5 / DT) do
+		local _, events = MatchRules.step(match, nil, nil, DT)
+		if hasMatchEvent(events, "kickoffStarted") then
+			kicked = true
+			break
+		end
+	end
+	check(kicked, "no kickoff after goalPause")
+	check(match.phase == "kickoff" and sim.puckHeld, "serve should be held")
+	check(sim.puckZ < 0 and math.abs(sim.puckZ + 5.5) < EPS, `serve should be on p2's half at z = -5.5 ({sim.puckZ})`)
+	check(m1.z == m1.homeZ and m2.z == m2.homeZ, "mallets not reset home for the serve")
+	for _ = 1, math.ceil(0.55 / DT) do
+		MatchRules.step(match, nil, nil, DT)
+	end
+	check(match.phase == "playing" and not sim.puckHeld, "serve kickoff never released")
+end)
+
+test("match: seventh goal ends the match, rematch resets to 0 - 0", function()
+	local match = MatchRules.createMatch()
+	local sim = match.sim
+	match.p2Score = 6
+	for _ = 1, math.ceil(0.8 / DT) do
+		MatchRules.step(match, nil, nil, DT)
+	end
+	sim.puckX, sim.puckZ = -0.4, 9
+	sim.puckVX, sim.puckVZ = 0, 40
+	local ended: MatchEvent? = nil
+	for _ = 1, 240 do
+		local _, events = MatchRules.step(match, direct(6, 10), nil, DT)
+		ended = hasMatchEvent(events, "matchEnded")
+		if ended then
+			break
+		end
+	end
+	check(ended ~= nil and ended.winner == 2, "matchEnded not emitted for p2")
+	check(match.phase == "matchOver" and match.winner == 2 and match.p2Score == 7, "match not over")
+	for _ = 1, 240 do
+		MatchRules.step(match, nil, nil, DT)
+		check(match.phase == "matchOver", "matchOver should persist")
+	end
+	local events = MatchRules.resetMatch(match)
+	check(hasMatchEvent(events, "kickoffStarted") ~= nil, "rematch emitted no kickoff")
+	check(match.p1Score == 0 and match.p2Score == 0 and match.winner == nil, "rematch did not reset score")
+	check(match.phase == "kickoff" and sim.puckX == 0 and sim.puckZ == 0, "rematch not a center serve")
+end)
+
+----------------------------------------------------------------------------
+-- 4. Deterministic bot-vs-bot match
+----------------------------------------------------------------------------
+
+local TICK_CAP = 14400
+
+local function runBotMatch(seed1: number, seed2: number): (number, number, number, number)
+	local match = MatchRules.createMatch()
+	local bot1 = BotBrain.create(nil, seed1)
+	local bot2 = BotBrain.create(BotBrain.Profiles.Medium, seed2)
+	local ticks = 0
+	local still, maxStill = 0, 0
+	local hits = 0
+	while match.phase ~= "matchOver" and ticks < TICK_CAP do
+		local i1 = BotBrain.computeInput(bot1, match.sim, match, 1, DT)
+		local i2 = BotBrain.computeInput(bot2, match.sim, match, 2, DT)
+		local simEvents = MatchRules.step(match, i1, i2, DT)
+		ticks += 1
+		for _, event in simEvents do
+			if event.kind == "malletHit" then
+				hits += 1
+			end
+		end
+		assertInvariants(match.sim, `bot match tick {ticks}`)
+		if match.phase == "playing" and TableSim.puckSpeed(match.sim) < 0.5 then
+			still += DT
+			maxStill = math.max(maxStill, still)
+		else
+			still = 0
+		end
+	end
+	check(match.phase == "matchOver", `bot match did not finish within {TICK_CAP} ticks ({match.p1Score} - {match.p2Score})`)
+	check(maxStill < 3, `puck stalled for {maxStill}s`)
+	check(hits > 20, "bots barely touched the puck")
+	return match.p1Score, match.p2Score, ticks, match.winner or 0
+end
+
+test("bot vs bot: deterministic first-to-7 match finishes cleanly", function()
+	local a1, a2, aTicks, aWinner = runBotMatch(17, 36)
+	check((a1 == 7) ~= (a2 == 7), `invalid final score {a1} - {a2}`)
+	check(aWinner == (if a1 == 7 then 1 else 2), "winner does not match the score")
+	local b1, b2, bTicks, bWinner = runBotMatch(17, 36)
+	check(a1 == b1 and a2 == b2 and aTicks == bTicks and aWinner == bWinner, "same seeds produced different matches")
+	print(`      bot match {a1} - {a2} in {aTicks} ticks`)
+end)
+
+----------------------------------------------------------------------------
+-- 5. Stress
+----------------------------------------------------------------------------
+
+test("stress: 10,000 randomized steps (open goals, 50/50s, corners) keep invariants", function()
 	for pass = 1, 2 do
 		math.randomseed(1234 + pass)
-		local state = TableSim.createState(config({ wallRallyMode = pass == 1 }))
+		local state = TableSim.createState(config({ wallRallyMode = pass == 2 }))
 		local function randomInput(side: number): MalletInput?
 			local roll = math.random()
 			if roll < 0.45 then
@@ -111,65 +505,52 @@ test("stress: 10,000 randomized steps keep invariants", function()
 			end
 			return nil
 		end
+		local faceoff = 0
 		for i = 1, 10000 do
 			if i % 500 == 0 then
 				-- Deliberate overspeed kick: the sim must re-clamp.
 				state.puckVX = (math.random() * 2 - 1) * 200
 				state.puckVZ = (math.random() * 2 - 1) * 200
 			end
+			if i % 700 == 0 then
+				TableSim.placePuck(state, 0, 0)
+				faceoff = 60
+			end
+			if i % 900 == 0 then
+				-- Fire the puck into a random chamfered corner.
+				local sx = if math.random() < 0.5 then -1 else 1
+				local sz = if math.random() < 0.5 then -1 else 1
+				TableSim.placePuck(state, sx * 5, sz * 12)
+				state.puckVX, state.puckVZ = sx * 40, sz * 40
+			end
+			local p1, p2
+			if faceoff > 0 then
+				faceoff -= 1
+				p1, p2 = direct(0, 0), direct(0, 0)
+			else
+				p1, p2 = randomInput(1), randomInput(2)
+			end
 			local dt = if math.random() < 0.1 then DT * 3 else DT
-			TableSim.step(state, randomInput(1), randomInput(2), dt)
+			local events = TableSim.step(state, p1, p2, dt)
 			assertInvariants(state, `stress pass {pass} step {i}`)
-		end
-	end
-end)
-
-test("rail pinch: mallet pinning puck against side rail resolves cleanly", function()
-	local state = TableSim.createState()
-	local cfg = state.config
-	local wallX = cfg.width * 0.5 - cfg.puckRadius
-	local startZ = 8
-	state.puckX, state.puckZ = wallX, startZ
-	state.puckVX, state.puckVZ = 0, 0
-	local mallet = state.mallets[1]
-
-	local maxDisplacement = 0
-	for i = 1, 240 do
-		TableSim.step(state, direct(cfg.width, startZ), nil, DT)
-		assertInvariants(state, `pinch step {i}`)
-		maxDisplacement = math.max(maxDisplacement, math.abs(state.puckZ - startZ))
-	end
-	local dx, dz = state.puckX - mallet.x, state.puckZ - mallet.z
-	check(math.sqrt(dx * dx + dz * dz) >= CONTACT - 1e-3, "puck still overlapping mallet after pinch")
-	check(maxDisplacement > 0.5, `puck froze in pinch (max displacement {maxDisplacement})`)
-end)
-
-test("catch vs strike: stationary mallet absorbs, forward strike fires", function()
-	local function rebound(target: MalletInput, puckZ: number): number
-		local state = TableSim.createState()
-		state.puckX, state.puckZ = 0, puckZ
-		state.puckVX, state.puckVZ = 0, 30
-		for _ = 1, 240 do
-			local hit = firstEvent(TableSim.step(state, target, nil, DT), "malletHit")
-			if hit then
-				return hit.speed
+			if firstEvent(events, "goal") then
+				check(pass == 1, "goal scored in wall-rally mode")
+				TableSim.placePuck(state, 0, if math.random() < 0.5 then -5.5 else 5.5)
 			end
 		end
-		error("puck never reached mallet")
 	end
-	local home = TableSim.createState().mallets[1]
-	local catchSpeed = rebound(direct(home.x, home.z), 4)
-	local strikeSpeed = rebound(direct(0, 0), 1)
-	check(catchSpeed < 30 * 0.7, `catch rebound too lively ({catchSpeed})`)
-	check(strikeSpeed > catchSpeed * 1.5, `strike ({strikeSpeed}) not noticeably faster than catch ({catchSpeed})`)
 end)
 
-test("far-half stall: dead puck auto-serves toward +Z after 1.5s", function()
-	local state = TableSim.createState()
+----------------------------------------------------------------------------
+-- Wall-rally config flag (Session 1 mode kept for tests)
+----------------------------------------------------------------------------
+
+test("wall rally: far-half dead puck auto-serves toward +Z after 1.5s", function()
+	local state = TableSim.createState(config({ wallRallyMode = true }))
+	check(not state.mallets[2].active, "p2 mallet should be inactive in wall-rally mode")
 	state.puckX, state.puckZ = 0, -8
 	state.puckVX, state.puckVZ = 0, 0
-	local steps14 = math.floor(1.4 / DT)
-	for _ = 1, steps14 do
+	for _ = 1, math.floor(1.4 / DT) do
 		TableSim.step(state, nil, nil, DT)
 	end
 	check(state.puckVZ == 0 and state.puckVX == 0, "puck served too early")
@@ -185,8 +566,8 @@ test("far-half stall: dead puck auto-serves toward +Z after 1.5s", function()
 	check(state.puckVZ > math.abs(state.puckVX), "serve not aimed toward +Z")
 end)
 
-test("two-sided readiness: p2 mallet clamps to its half and strikes", function()
-	local state = TableSim.createState(config({ wallRallyMode = false }))
+test("two-sided: p2 mallet clamps to its half and strikes back", function()
+	local state = TableSim.createState()
 	local opponent = state.mallets[2]
 	check(opponent.active, "opponent mallet inactive with wallRallyMode = false")
 
@@ -206,13 +587,11 @@ test("two-sided readiness: p2 mallet clamps to its half and strikes", function()
 	local hit: SimEvent? = nil
 	for _ = 1, 240 do
 		hit = firstEvent(TableSim.step(state, nil, direct(0, -12), DT), "malletHit")
-		check(opponent.z <= -TableConfig.malletRadius + EPS, "p2 mallet crossed center")
 		if hit then
 			break
 		end
 	end
-	check(hit ~= nil, "no malletHit against p2 mallet")
-	check(hit ~= nil and hit.side == 2, "hit event not attributed to side 2")
+	check(hit ~= nil and hit.side == 2, "no malletHit attributed to side 2")
 	check(state.puckVZ > 0, "puck not deflected back toward +Z by p2")
 	assertInvariants(state, "two-sided")
 end)
