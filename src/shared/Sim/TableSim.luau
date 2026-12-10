@@ -13,12 +13,15 @@
 
 	Substep order (hard-blocker ordering):
 	  1. mallets move toward their input targets (maxMalletMoveSpeed), clamped
-	     inside their half
+	     inside their half; the intended (pre-pushback) position feeds the
+	     strike velocity before any collision runs
 	  2. resolveMalletPuck: swept puck-vs-mallet impacts, then any residual
 	     overlap pushes only the mallet back; 50/50 separation
 	  3. resolveWallsAndChamfers + resolveGoalposts (+ goal detection)
 	  4. resolveWallPinch: a puck held by a wall never moves through a mallet;
-	     only the mallet is pushed back, the puck gets a bounded wall slide
+	     only the mallet is pushed back, the puck slides along the wall
+	  5. final safety net, then a last mallet-only separation pass so no
+	     substep ends with the puck embedded in a mallet
 ]]
 
 local TableConfig = require("./TableConfig")
@@ -165,6 +168,8 @@ local function newMallet(cfg: Config, side: number, active: boolean): MalletStat
 		z = homeZ,
 		prevX = 0,
 		prevZ = homeZ,
+		prevMovedX = 0,
+		prevMovedZ = homeZ,
 		targetX = 0,
 		targetZ = homeZ,
 		homeX = 0,
@@ -188,6 +193,7 @@ local function resetMalletTo(state: SimState, m: MalletState, x: number, z: numb
 	x, z = clampMalletPosition(state.config, m, x, z)
 	m.x, m.z = x, z
 	m.prevX, m.prevZ = x, z
+	m.prevMovedX, m.prevMovedZ = x, z
 	m.targetX, m.targetZ = x, z
 	m.strikeVX, m.strikeVZ = 0, 0
 	m.histHead = 1
@@ -223,9 +229,16 @@ local function recordHistory(m: MalletState, t: number)
 	m.histCount = math.min(m.histCount + 1, HISTORY_CAPACITY)
 end
 
--- Velocity from the oldest sample still inside the rolling window. Smooths
--- touch-frame quantization without lagging the mallet's position.
-local function updateStrikeVelocity(m: MalletState, now: number, cfg: Config)
+-- Strike velocity of the mallet's intended motion this substep, called right
+-- after moveMalletToTarget and before any collision pushback. It is the faster
+-- of:
+--   1. the rolling-window velocity from the oldest intended-position sample
+--      still inside velocityWindowSec (bridges ~60Hz touch gaps), and
+--   2. the intended substep velocity (m - prevMoved) / h, so a flick from rest
+--      hits with full speed on its very first substep.
+-- A finger held still past a wall-pinned puck keeps m == prevMoved (the mallet
+-- is pushed back and re-advances by the same step), so it adds no fake speed.
+local function updateStrikeVelocity(m: MalletState, now: number, h: number, cfg: Config)
 	local best = m.histHead
 	local idx = m.histHead
 	for _ = 2, m.histCount do
@@ -239,15 +252,19 @@ local function updateStrikeVelocity(m: MalletState, now: number, cfg: Config)
 		best = idx
 	end
 
+	local vx, vz = 0, 0
 	local age = now - m.histT[best]
-	if age <= 1e-9 then
-		m.strikeVX = 0
-		m.strikeVZ = 0
-		return
+	if age > 1e-9 then
+		vx = (m.x - m.histX[best]) / age
+		vz = (m.z - m.histZ[best]) / age
 	end
 
-	local vx = (m.x - m.histX[best]) / age
-	local vz = (m.z - m.histZ[best]) / age
+	local sx = (m.x - m.prevMovedX) / h
+	local sz = (m.z - m.prevMovedZ) / h
+	if sx * sx + sz * sz > vx * vx + vz * vz then
+		vx, vz = sx, sz
+	end
+
 	local s2 = vx * vx + vz * vz
 	local maxSpeed = cfg.maxMalletStrikeSpeed
 	if s2 > maxSpeed * maxSpeed then
@@ -690,9 +707,10 @@ end
 
 -- Hard-blocker pinch: the puck touches a wall/chamfer/post AND overlaps a
 -- mallet. The wall wins: push only the mallet back out along the separation
--- normal (clamped to its half) and give the puck a bounded tangential slide.
--- The puck is never moved through or behind the mallet.
-local function resolveWallPinch(state: SimState, m: MalletState, h: number, events: { SimEvent })
+-- normal (clamped to its half) and give the puck a tangential slide. If the
+-- mallet cannot retreat (its own boundary), the puck slides the full clearance
+-- along the wall. The puck is never moved through or behind the mallet.
+local function resolveWallPinch(state: SimState, m: MalletState, events: { SimEvent })
 	local cfg = state.config
 	if not overlapsMallet(state, m, 0) then
 		return
@@ -717,7 +735,7 @@ local function resolveWallPinch(state: SimState, m: MalletState, h: number, even
 	local mnx, mnz = normalize(-dx, -dz, wnx, wnz)
 	m.x, m.z = clampMalletPosition(cfg, m, state.puckX + mnx * contact, state.puckZ + mnz * contact)
 
-	-- 2) Puck keeps only a bounded slide along the wall, away from the mallet.
+	-- 2) Puck keeps a bounded tangential velocity along the wall, away from the mallet.
 	local tx, tz = -wnz, wnx
 	local along = (state.puckX - m.x) * tx + (state.puckZ - m.z) * tz
 	if along < 0 then
@@ -729,19 +747,40 @@ local function resolveWallPinch(state: SimState, m: MalletState, h: number, even
 	state.puckVX = tx * slide + wnx * away
 	state.puckVZ = tz * slide + wnz * away
 
-	-- 3) Mallet was clamped and still overlaps: slide the puck along the wall
-	-- by at most one substep of pinchMaxSpeed (never through the mallet).
+	-- 3) Mallet was clamped (its own boundary) and still overlaps: slide the
+	-- puck the full tangential clearance along the wall (then clamp it to the
+	-- table) so it never stays embedded in the mallet across substeps. The
+	-- slide always points away from the mallet, so it never crosses it.
 	local qx = state.puckX - m.x
 	local qz = state.puckZ - m.z
 	local q2 = qx * qx + qz * qz
 	if q2 < contact * contact then
 		local proj = qx * tx + qz * tz
 		local s = -proj + math.sqrt(math.max(proj * proj - (q2 - contact * contact), 0))
-		s = math.clamp(s, 0, cfg.pinchMaxSpeed * h)
+		s = math.max(s, 0)
 		state.puckX += tx * s
 		state.puckZ += tz * s
 		resolveWallsAndChamfers(state, nil)
 		resolveGoalposts(state, nil)
+	end
+end
+
+----------------------------------------------------------------------------
+-- Final mallet separation
+----------------------------------------------------------------------------
+
+-- After the last wall clamp, any mallet still overlapping the live puck is
+-- pushed back to contact distance along the separation normal (clamped to its
+-- half/chamfers). Only mallets move, so a wall clamp can never leave the puck
+-- embedded in a mallet at the end of a substep.
+local function separateMalletsFromPuckFinal(state: SimState)
+	local cfg = state.config
+	local contact = cfg.puckRadius + cfg.malletRadius
+	for _, m in state.mallets do
+		if m.active and overlapsMallet(state, m, 0) then
+			local nx, nz = normalize(m.x - state.puckX, m.z - state.puckZ, 0, -forwardZ(m.side))
+			m.x, m.z = clampMalletPosition(cfg, m, state.puckX + nx * contact, state.puckZ + nz * contact)
+		end
 	end
 end
 
@@ -799,6 +838,11 @@ local function substep(state: SimState, h: number, events: { SimEvent })
 			m.prevX = m.x
 			m.prevZ = m.z
 			moveMalletToTarget(m, h, cfg)
+			-- Intended position, before any collision pushback: this is what
+			-- the player's hand is doing, so it feeds the strike velocity.
+			recordHistory(m, state.time)
+			updateStrikeVelocity(m, state.time, h, cfg)
+			m.prevMovedX, m.prevMovedZ = m.x, m.z
 		end
 	end
 
@@ -833,7 +877,7 @@ local function substep(state: SimState, h: number, events: { SimEvent })
 		if state.goalSide == nil then
 			for _, m in state.mallets do
 				if m.active then
-					resolveWallPinch(state, m, h, events)
+					resolveWallPinch(state, m, events)
 				end
 			end
 		end
@@ -844,15 +888,11 @@ local function substep(state: SimState, h: number, events: { SimEvent })
 		end
 		resolveWallsAndChamfers(state, nil)
 		resolveGoalposts(state, nil)
+		if state.goalSide == nil then
+			separateMalletsFromPuckFinal(state)
+		end
 		clampSpeed(state)
 		updateStall(state, h)
-	end
-
-	for _, m in state.mallets do
-		if m.active then
-			recordHistory(m, state.time)
-			updateStrikeVelocity(m, state.time, cfg)
-		end
 	end
 end
 

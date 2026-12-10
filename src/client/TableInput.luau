@@ -4,8 +4,10 @@
 --           the ray is cast TOUCH_LIFT_FRACTION * ViewportSize.Y above the
 --           finger so the mallet stays visible; the mouse is exact.
 --   PAD:    relative drag into a persistent, clamped table target (never a
---           per-frame delta, so fast swipes can't drop distance).
---           PAD_VIEWPORT_FRACTION * ViewportSize.Y of drag spans the table width.
+--           per-frame delta, so fast swipes can't drop distance). The drag is
+--           scaled by the live camera projection of the player's half of the
+--           table, so N px of drag moves the mallet N px on screen, exactly
+--           like DIRECT, at any aspect ratio.
 
 local GuiService = game:GetService("GuiService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -27,7 +29,6 @@ export type TableInput = {
 	destroy: () -> (),
 }
 
-local PAD_VIEWPORT_FRACTION = 0.32 -- thumb travel (of ViewportSize.Y) that spans the table width
 local TOUCH_LIFT_FRACTION = 0.045 -- constant upward ray offset for touch DIRECT
 local PLAYER_SIDE = 1
 
@@ -94,17 +95,29 @@ function TableInput.new(tableCFrame: CFrame, config: Config?, sim: SimState): Ta
 
 	local function addPadDelta(deltaPx: Vector2)
 		local camera = workspace.CurrentCamera
-		if camera == nil or camera.ViewportSize.Y < 1 then
+		if camera == nil then
 			return
 		end
-		-- Uniform scale: screen right = +X, screen down (+Y) = +Z (toward player).
-		local scale = cfg.width / (PAD_VIEWPORT_FRACTION * camera.ViewportSize.Y)
-		padTargetX, padTargetZ = TableSim.clampMalletTarget(
-			sim,
-			PLAYER_SIDE,
-			padTargetX + deltaPx.X * scale,
-			padTargetZ + deltaPx.Y * scale
-		)
+		-- Screen px per table stud on the player's half (side 1, z >= 0):
+		-- horizontally across the table at mid-half, vertically from the
+		-- center line to the player's goal line. Screen right = +X, screen
+		-- down (+Y) = +Z (toward player).
+		local halfW = cfg.width * 0.5
+		local halfL = cfg.length * 0.5
+		local pLeft = camera:WorldToViewportPoint(tableCFrame:PointToWorldSpace(Vector3.new(-halfW, 0, halfL * 0.5)))
+		local pRight = camera:WorldToViewportPoint(tableCFrame:PointToWorldSpace(Vector3.new(halfW, 0, halfL * 0.5)))
+		local pMid = camera:WorldToViewportPoint(tableCFrame:PointToWorldSpace(Vector3.new(0, 0, 0)))
+		local pNear = camera:WorldToViewportPoint(tableCFrame:PointToWorldSpace(Vector3.new(0, 0, halfL)))
+		local pxPerStudX = math.abs(pRight.X - pLeft.X) / cfg.width
+		local pxPerStudZ = math.abs(pNear.Y - pMid.Y) / halfL
+		if pxPerStudX >= 1 and pxPerStudZ >= 1 then
+			padTargetX, padTargetZ = TableSim.clampMalletTarget(
+				sim,
+				PLAYER_SIDE,
+				padTargetX + deltaPx.X / pxPerStudX,
+				padTargetZ + deltaPx.Y / pxPerStudZ
+			)
+		end
 	end
 
 	local function clearTouch()
@@ -195,8 +208,12 @@ function TableInput.new(tableCFrame: CFrame, config: Config?, sim: SimState): Ta
 	return {
 		getInput = function(): MalletInput?
 			if sim.teleportCount ~= seenTeleport then
-				-- Serve/rematch snapped the mallets: don't drag the old target along.
+				-- Serve/rematch snapped the mallets: don't drag the old target along,
+				-- and drop a stale DIRECT tap so the mallet isn't pulled back to it.
 				syncPadToMallet()
+				if activeTouch == nil then
+					hasTarget = false
+				end
 			end
 			if mode == "PAD" then
 				return { mode = "direct", targetX = padTargetX, targetZ = padTargetZ }
