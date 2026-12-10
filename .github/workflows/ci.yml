@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rokit toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.rokit
+          key: rokit-${{ runner.os }}-${{ hashFiles('rokit.toml') }}
+
+      - name: Install Rokit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -x "$HOME/.rokit/bin/rokit" ]; then
+            curl -sSfL https://raw.githubusercontent.com/rojo-rbx/rokit/main/scripts/install.sh | bash
+          fi
+          echo "$HOME/.rokit/bin" >> "$GITHUB_PATH"
+
+      - name: Install tools
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: rokit install --no-trust-check
+
+      - name: Generate Roblox std (if not committed)
+        run: |
+          if [ ! -f roblox.yml ]; then
+            selene generate-roblox-std
+          fi
+
+      - name: Lint, test, build
+        run: ./scripts/check.sh
+
+      - name: Publish to Roblox (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          ROBLOX_UNIVERSE_ID: ${{ secrets.ROBLOX_UNIVERSE_ID }}
+          ROBLOX_PLACE_ID: ${{ secrets.ROBLOX_PLACE_ID }}
+        run: |
+          if [ -z "$ROBLOX_API_KEY" ] || [ -z "$ROBLOX_UNIVERSE_ID" ] || [ -z "$ROBLOX_PLACE_ID" ]; then
+            echo "Roblox publish secrets not set; skipping publish."
+            exit 0
+          fi
+          url="https://apis.roblox.com/universes/v1/${ROBLOX_UNIVERSE_ID}/places/${ROBLOX_PLACE_ID}/versions?versionType=Published"
+          for attempt in 1 2 3 4; do
+            code=$(curl -sS -o response.json -w '%{http_code}' -X POST "$url" \
+              -H "x-api-key: ${ROBLOX_API_KEY}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @build.rbxl || echo "000")
+            if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then
+              echo "Published: $(cat response.json)"
+              exit 0
+            fi
+            if [ "$code" = "429" ] || [ "$code" -ge 500 ] || [ "$code" = "000" ]; then
+              if [ "$attempt" -lt 4 ]; then
+                wait_s=$((attempt * 10))
+                echo "Publish attempt $attempt got HTTP $code; retrying in ${wait_s}s"
+                sleep "$wait_s"
+                continue
+              fi
+            fi
+            echo "Publish failed with HTTP $code: $(cat response.json 2>/dev/null)"
+            exit 1
+          done
