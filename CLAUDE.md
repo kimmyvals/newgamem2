@@ -1,16 +1,24 @@
 # Air Hockey (Roblox / Rojo)
 
 ## Architecture (3 layers)
-1. `src/shared/Sim/` — pure Luau 2D sim (`TableConfig`, `TableSim`). ZERO Roblox globals
-   (no `game`, `workspace`, `Instance`, `RunService`, `Vector3`, `CFrame`). Sibling string
-   requires only (`require("./TableConfig")`) so it runs identically in Roblox and Lune.
+1. `src/shared/Sim/` — pure Luau, ZERO Roblox globals (no `game`, `workspace`, `Instance`,
+   `RunService`, `Vector3`, `CFrame`) and no `math.random`. Sibling string requires only
+   (`require("./TableConfig")`) so it runs identically in Roblox and Lune.
+   - `TableConfig`: every size/tuning constant. `TableSim`: physics only (walls, 45° chamfers,
+     goalposts, open goals + pockets, mallet impacts, hard-blocker pinch, `applyShockwave`).
+   - `MatchRules`: first-to-7 phases (`kickoff`/`playing`/`goalPause`/`matchOver`), serves,
+     score, goal shockwave; `step(match, p1, p2, dt) -> (simEvents, matchEvents)`.
+   - `BotBrain`: deterministic bot (seeded LCG). `BotProfile` is pure data (future ELO tiers);
+     `computeInput(bot, sim, match, side, dt)` plays either side.
 2. `src/client/` — view/input/camera/runner that read and drive the sim (`TableView`,
-   `TableCamera`, `TableInput`, `LocalRunner`, `init.client.luau`).
+   `TableCamera`, `TableInput`, `LocalRunner` = player vs `BotBrain` via `MatchRules`,
+   `init.client.luau` = barebones right-margin HUD). Snap interpolation on `sim.teleportCount`.
 3. `src/server/` — future authority (match/table sim, DataStore, ELO). Placeholder for now.
 
 ## Coordinates (table-local XZ plane)
 Table centered at (0, 0). `+X` right, `-Z` far end (side 2), `+Z` near end (side 1 / player).
 Side 1 mallet: `z in [malletR, halfL - malletR]`; side 2 mirrors on `z <= -malletR`.
+Corners: `|x| + |z| <= halfW + halfL - cornerChamfer - r*sqrt(2)`. Side 1 scores into `-Z`.
 World = `tableCFrame:ToWorldSpace(...)`. `TableConfig` is the single source of sizes.
 
 ## Verify

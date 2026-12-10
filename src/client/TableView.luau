@@ -1,7 +1,8 @@
 --!strict
 -- Greybox table visuals built procedurally from TableConfig.
 -- All Parts: Anchored, CanCollide = false, SmoothPlastic. Sim (x, z) maps to
--- world through tableCFrame:ToWorldSpace(...).
+-- world through tableCFrame:ToWorldSpace(...). Rails, 45° corner bumpers,
+-- goalposts and goal pockets match the sim's hitboxes exactly.
 
 local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -10,11 +11,16 @@ local TableConfig = require(ReplicatedStorage.Shared.Sim.TableConfig)
 
 type Config = TableConfig.Config
 
+export type PuckStyle = "normal" | "dim" | "hidden"
+
 export type TableView = {
 	model: Model,
 	tableCFrame: CFrame,
 	setPuck: (x: number, z: number) -> (),
+	setPuckStyle: (style: PuckStyle) -> (),
 	setMallet: (side: number, x: number, z: number) -> (),
+	-- Briefly flash the goal-line bar of the goal `scorer` just scored into.
+	flashGoal: (scorer: number) -> (),
 	flush: () -> (),
 	destroy: () -> (),
 }
@@ -25,19 +31,29 @@ local COLORS = {
 	surface = Color3.fromRGB(24, 28, 34),
 	line = Color3.fromRGB(235, 240, 245),
 	goalMarker = Color3.fromRGB(255, 176, 46),
-	goalMouth = Color3.fromRGB(14, 16, 20),
+	goalPocket = Color3.fromRGB(14, 16, 20),
+	goalPost = Color3.fromRGB(220, 224, 230),
 	rail = Color3.fromRGB(128, 134, 142),
 	puck = Color3.fromRGB(0, 220, 255),
 	mallet1 = Color3.fromRGB(235, 40, 50),
 	mallet1Handle = Color3.fromRGB(170, 24, 32),
-	mallet2 = Color3.fromRGB(60, 120, 255),
-	mallet2Handle = Color3.fromRGB(34, 74, 180),
+	mallet2 = Color3.fromRGB(56, 130, 246),
+	mallet2Handle = Color3.fromRGB(32, 82, 170),
 }
+
+local GOAL_FLASH_SEC = 0.45
+local PUCK_DIM_TRANSPARENCY = 0.4
+local POCKET_WALL = 0.3 -- thickness of the pocket's side/back walls
+local POST_RADIUS = 0.14
+local FILL_DROP = 0.02 -- corner fills sit just below rail tops (no coplanar faces)
+local POCKET_FLOOR_BOTTOM = -0.45
+local POCKET_WALL_TOP = 0.42
 
 local LINE_WIDTH = 0.14
 local LINE_HEIGHT = 0.02
 local LINE_Y = 0.015
 local VERTICAL_CYLINDER = CFrame.Angles(0, 0, math.pi * 0.5)
+local INV_SQRT2 = 1 / math.sqrt(2)
 
 local TableView = {}
 
@@ -111,6 +127,11 @@ local function addArc(
 	end
 end
 
+-- Mallet color for a side (HUD score digits and goal flashes match it).
+function TableView.sideColor(side: number): Color3
+	return if side == 1 then COLORS.mallet1 else COLORS.mallet2
+end
+
 -- Clean neutral lighting: no washed-out bloom, no pitch-black shadows.
 function TableView.applyLighting()
 	Lighting.Ambient = Color3.fromRGB(88, 90, 98)
@@ -155,11 +176,14 @@ function TableView.new(tableCFrame: CFrame, config: Config?): TableView
 	)
 	makePart("Surface", Vector3.new(cfg.width, 1, cfg.length), at(0, -0.5, 0), COLORS.surface, model)
 
-	-- Rails: full side rails, end rails split around the goal slot.
+	-- Side rails stop where the 45° chamfers begin.
+	local chamfer = cfg.cornerChamfer
+	local gw2 = cfg.goalWidth * 0.5
+	local pocketDepth = cfg.goalPocketDepth
 	for _, sign in { -1, 1 } do
 		makePart(
 			"SideRail",
-			Vector3.new(rail, railH, cfg.length + rail * 2),
+			Vector3.new(rail, railH, (halfL - chamfer) * 2),
 			at(sign * (halfW + rail * 0.5), railH * 0.5, 0),
 			COLORS.rail,
 			model,
@@ -167,29 +191,107 @@ function TableView.new(tableCFrame: CFrame, config: Config?): TableView
 			true
 		)
 	end
-	local endSegmentWidth = (cfg.width - cfg.goalWidth) * 0.5 + rail
+
+	local goalMarkers: { [number]: Part } = {}
+	local endSegmentWidth = halfW - chamfer - gw2
 	for _, zSign in { -1, 1 } do
 		local railZ = zSign * (halfL + rail * 0.5)
 		for _, xSign in { -1, 1 } do
+			-- End rail: goalWidth/2 <= |x| <= halfW - chamfer.
 			makePart(
 				"EndRail",
 				Vector3.new(endSegmentWidth, railH, rail),
-				at(xSign * (cfg.goalWidth * 0.5 + endSegmentWidth * 0.5), railH * 0.5, railZ),
+				at(xSign * (gw2 + endSegmentWidth * 0.5), railH * 0.5, railZ),
 				COLORS.rail,
 				model,
 				nil,
 				true
 			)
+
+			-- 45° corner bumper flush across the inner chamfer chord, offset
+			-- outward by half the rail thickness.
+			local outX, outZ = xSign * INV_SQRT2, zSign * INV_SQRT2
+			local midX = xSign * (halfW - chamfer * 0.5) + outX * rail * 0.5
+			local midZ = zSign * (halfL - chamfer * 0.5) + outZ * rail * 0.5
+			local center = Vector3.new(midX, railH * 0.5, midZ)
+			makePart(
+				"CornerRail",
+				Vector3.new(chamfer * math.sqrt(2), railH, rail),
+				tableCFrame:ToWorldSpace(CFrame.lookAt(center, center + Vector3.new(outX, 0, outZ))),
+				COLORS.rail,
+				model,
+				nil,
+				true
+			)
+
+			-- Fill the cut corner behind the bumper (three non-overlapping
+			-- blocks, all outside the chamfer line).
+			local fillH = railH - FILL_DROP
+			local function fill(x0: number, x1: number, z0: number, z1: number)
+				makePart(
+					"CornerFill",
+					Vector3.new(x1 - x0, fillH, z1 - z0),
+					at(xSign * (x0 + x1) * 0.5, fillH * 0.5, zSign * (z0 + z1) * 0.5),
+					COLORS.rail,
+					model
+				)
+			end
+			fill(halfW, halfW + rail, halfL - chamfer, halfL + rail)
+			fill(halfW - chamfer, halfW, halfL, halfL + rail)
+			fill(halfW - chamfer * 0.5, halfW, halfL - chamfer * 0.5, halfL)
+
+			-- Goalpost at (±goalWidth/2, ±halfL).
+			local postH = railH + 0.06
+			makePart(
+				"GoalPost",
+				Vector3.new(postH, POST_RADIUS * 2, POST_RADIUS * 2),
+				at(xSign * gw2, postH * 0.5, zSign * halfL) * VERTICAL_CYLINDER,
+				COLORS.goalPost,
+				model,
+				Enum.PartType.Cylinder
+			)
+
+			-- Pocket side wall behind the end rail.
+			local wallLen = pocketDepth - rail + POCKET_WALL
+			makePart(
+				"PocketWall",
+				Vector3.new(POCKET_WALL, POCKET_WALL_TOP - POCKET_FLOOR_BOTTOM, wallLen),
+				at(
+					xSign * (gw2 + POCKET_WALL * 0.5),
+					(POCKET_WALL_TOP + POCKET_FLOOR_BOTTOM) * 0.5,
+					zSign * (halfL + rail + wallLen * 0.5)
+				),
+				COLORS.body,
+				model
+			)
 		end
+
+		-- Shallow dark recessed pocket floor + back wall + base.
+		local pocketZ = zSign * (halfL + pocketDepth * 0.5)
 		makePart(
-			"GoalMouth",
-			Vector3.new(cfg.goalWidth, railH * 0.5, rail),
-			at(0, railH * 0.25, railZ),
-			COLORS.goalMouth,
+			"GoalPocket",
+			Vector3.new(cfg.goalWidth, 0.4, pocketDepth),
+			at(0, -0.25, pocketZ),
+			COLORS.goalPocket,
 			model
 		)
-		-- Goal-slot floor marker
 		makePart(
+			"PocketBase",
+			Vector3.new(cfg.goalWidth + POCKET_WALL * 2, 2.05, pocketDepth + POCKET_WALL),
+			at(0, -1.475, zSign * (halfL + (pocketDepth + POCKET_WALL) * 0.5)),
+			COLORS.body,
+			model
+		)
+		makePart(
+			"PocketBack",
+			Vector3.new(cfg.goalWidth + POCKET_WALL * 2, POCKET_WALL_TOP - POCKET_FLOOR_BOTTOM, POCKET_WALL),
+			at(0, (POCKET_WALL_TOP + POCKET_FLOOR_BOTTOM) * 0.5, zSign * (halfL + pocketDepth + POCKET_WALL * 0.5)),
+			COLORS.body,
+			model
+		)
+
+		-- Goal-line floor marker (flashes in the scorer's color).
+		goalMarkers[zSign] = makePart(
 			"GoalMarker",
 			Vector3.new(cfg.goalWidth, LINE_HEIGHT, 0.45),
 			at(0, LINE_Y, zSign * (halfL - 0.225)),
@@ -258,11 +360,22 @@ function TableView.new(tableCFrame: CFrame, config: Config?): TableView
 
 	model.Parent = workspace
 
+	local puckStyle: PuckStyle = "normal"
+	local flashUntil: { [number]: number } = {}
+
 	local view: TableView = {
 		model = model,
 		tableCFrame = tableCFrame,
 		setPuck = function(x: number, z: number)
 			movingCFrames[1] = at(x, puckY, z) * VERTICAL_CYLINDER
+		end,
+		setPuckStyle = function(style: PuckStyle)
+			if style == puckStyle then
+				return
+			end
+			puckStyle = style
+			puck.Transparency = if style == "hidden" then 1 elseif style == "dim" then PUCK_DIM_TRANSPARENCY else 0
+			puck.CastShadow = style ~= "hidden"
 		end,
 		setMallet = function(side: number, x: number, z: number)
 			local slot = malletSlots[side]
@@ -271,8 +384,24 @@ function TableView.new(tableCFrame: CFrame, config: Config?): TableView
 				movingCFrames[slot + 1] = at(x, handleY, z) * VERTICAL_CYLINDER
 			end
 		end,
+		flashGoal = function(scorer: number)
+			-- Side 1 scores into the -Z goal, side 2 into +Z.
+			local zSign = if scorer == 1 then -1 else 1
+			local marker = goalMarkers[zSign]
+			if marker then
+				marker.Color = TableView.sideColor(scorer)
+				flashUntil[zSign] = os.clock() + GOAL_FLASH_SEC
+			end
+		end,
 		flush = function()
 			workspace:BulkMoveTo(movingParts, movingCFrames, Enum.BulkMoveMode.FireCFrameChanged)
+			local now = os.clock()
+			for zSign, untilTime in flashUntil do
+				if now >= untilTime then
+					flashUntil[zSign] = nil
+					goalMarkers[zSign].Color = COLORS.goalMarker
+				end
+			end
 		end,
 		destroy = function()
 			model:Destroy()
