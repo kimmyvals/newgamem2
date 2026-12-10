@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -46,8 +47,69 @@ jobs:
       - name: Lint, test, build
         run: ./scripts/check.sh
 
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-rbxl
+          path: build.rbxl
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Publish to Roblox (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          ROBLOX_UNIVERSE_ID: ${{ secrets.ROBLOX_UNIVERSE_ID }}
+          ROBLOX_PLACE_ID: ${{ secrets.ROBLOX_PLACE_ID }}
+        run: |
+          if [ -z "$ROBLOX_API_KEY" ] || [ -z "$ROBLOX_UNIVERSE_ID" ] || [ -z "$ROBLOX_PLACE_ID" ]; then
+            echo "Roblox publish secrets not set; skipping publish."
+            exit 0
+          fi
+          url="https://apis.roblox.com/universes/v1/${ROBLOX_UNIVERSE_ID}/places/${ROBLOX_PLACE_ID}/versions?versionType=Published"
+          for attempt in 1 2 3 4; do
+            code=$(curl -sS -o response.json -w '%{http_code}' -X POST "$url" \
+              -H "x-api-key: ${ROBLOX_API_KEY}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @build.rbxl || echo "000")
+            if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then
+              echo "Published: $(cat response.json)"
+              exit 0
+            fi
+            if [ "$code" = "429" ] || [ "$code" -ge 500 ] || [ "$code" = "000" ]; then
+              if [ "$attempt" -lt 4 ]; then
+                wait_s=$((attempt * 10))
+                echo "Publish attempt $attempt got HTTP $code; retrying in ${wait_s}s"
+                sleep "$wait_s"
+                continue
+              fi
+            fi
+            echo "Publish failed with HTTP $code: $(cat response.json 2>/dev/null)"
+            exit 1
+          done
+
+  # GITHUB_TOKEN merges do not trigger a downstream `on: push` run, so a PR
+  # merged here publishes in this same job instead of waiting for main's CI.
+  merge-and-publish:
+    needs: check
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Squash-merge the PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh pr merge --squash --delete-branch "${{ github.event.pull_request.number }}"
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-rbxl
+
+      - name: Publish to Roblox
         env:
           ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
           ROBLOX_UNIVERSE_ID: ${{ secrets.ROBLOX_UNIVERSE_ID }}

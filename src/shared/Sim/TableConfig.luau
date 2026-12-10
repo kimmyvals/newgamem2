@@ -22,7 +22,10 @@ export type Config = {
 
 	-- Speeds
 	maxPuckSpeed: number,
-	maxMalletSpeed: number,
+	-- Free-positioning tracking speed (kinematic follow of the input target).
+	maxMalletMoveSpeed: number,
+	-- Caps only the rolling mallet velocity fed into puck impact impulses.
+	maxMalletStrikeSpeed: number,
 
 	-- Restitution / transfer
 	wallRestitution: number,
@@ -44,14 +47,6 @@ export type Config = {
 	pinchMinSpeed: number,
 	pinchMaxSpeed: number,
 
-	-- Goal shockwave (TableSim.applyShockwave)
-	shockwaveDuration: number,
-	shockwaveStrength: number,
-	shockwaveSoftening: number,
-	shockwaveMinSpeed: number,
-	shockwaveMaxSpeed: number,
-	shockwaveDamping: number,
-
 	-- Solo wall-rally mode (Session 1; kept as a test flag)
 	wallRallyMode: boolean,
 	stallSpeed: number,
@@ -61,22 +56,23 @@ export type Config = {
 
 local config: Config = {
 	width = 16,
-	length = 32,
+	length = 28,
 	surfaceY = 4,
 	railThickness = 0.8,
 	railHeight = 0.7,
-	goalWidth = 5.2,
-	cornerChamfer = 1.8, -- 45° corner cut, measured along each rail
+	goalWidth = 6.2,
+	cornerChamfer = 2.0, -- 45° corner cut, measured along each rail
 	goalPocketDepth = 1.6, -- recessed pocket behind each goal line
 
-	puckRadius = 0.65,
+	puckRadius = 0.78,
 	puckHeight = 0.25,
-	malletRadius = 0.95,
+	malletRadius = 1.05,
 	malletHeight = 0.45,
 	malletHandleHeight = 0.7,
 
-	maxPuckSpeed = 62, -- hardest real-table slap shots
-	maxMalletSpeed = 52, -- full-arm swing
+	maxPuckSpeed = 64, -- hardest real-table slap shots
+	maxMalletMoveSpeed = 110, -- mallet tracks the finger/cursor with no visible lag
+	maxMalletStrikeSpeed = 54, -- full-arm swing: the most a mallet can transfer into the puck
 
 	wallRestitution = 0.88, -- lively rails so bank shots hold speed
 	pocketRestitution = 0.15, -- goal pocket back wall swallows the puck
@@ -93,13 +89,6 @@ local config: Config = {
 
 	pinchMinSpeed = 3,
 	pinchMaxSpeed = 18,
-
-	shockwaveDuration = 0.85, -- mallet input override after a goal
-	shockwaveStrength = 260, -- knockback speed = strength / (distance + softening)
-	shockwaveSoftening = 2,
-	shockwaveMinSpeed = 12,
-	shockwaveMaxSpeed = 60,
-	shockwaveDamping = 4, -- exponential damping (1/s) of knockback velocity
 
 	wallRallyMode = false,
 	stallSpeed = 1.5,

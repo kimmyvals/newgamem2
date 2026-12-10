@@ -6,7 +6,8 @@
 
 	All reasoning happens in a "local" frame where the bot defends the +Z goal
 	(side 1 layout); side 2 mirrors z. Output is a direct-mode MalletInput
-	whose target is capped to profile.speedScale * maxMalletSpeed.
+	whose target is capped to profile.speedScale * maxMalletStrikeSpeed
+	(not the much higher free-tracking maxMalletMoveSpeed).
 
 	Behaviors (priority order while playing):
 	  1. Clear: dead/center puck, or puck behind the mallet (own-goal
@@ -28,7 +29,7 @@ type MalletInput = TableSim.MalletInput
 -- Pure data: Session 3 ELO tiers are just different tables of these.
 export type BotProfile = {
 	name: string,
-	speedScale: number, -- fraction of config.maxMalletSpeed the bot may move at
+	speedScale: number, -- fraction of config.maxMalletStrikeSpeed the bot may move at
 	homeDepth: number, -- crease arc radius measured from the goal center
 	arcMaxAngle: number, -- radians: how far the home arc swings to either side
 	aimVariance: number, -- studs of deterministic jitter on shot aim
@@ -37,7 +38,7 @@ export type BotProfile = {
 	strikeReach: number, -- studs the mallet drives past the puck when striking
 	jabLeadTime: number, -- seconds before an intercept to jab forward
 	reactionTime: number, -- seconds of delay on the puck state used for reads
-	jabSpeedScale: number, -- speed cap (fraction of maxMalletSpeed) for intercept jabs
+	jabSpeedScale: number, -- speed cap (fraction of maxMalletStrikeSpeed) for intercept jabs
 }
 
 export type Bot = {
@@ -61,15 +62,15 @@ type MatchState = MatchRules.MatchState
 local MEDIUM: BotProfile = table.freeze({
 	name = "Medium",
 	speedScale = 0.76,
-	homeDepth = 3.2,
+	homeDepth = 3.0,
 	arcMaxAngle = 0.85,
 	aimVariance = 1.1,
-	interceptError = 0.45,
+	interceptError = 0.7,
 	deadPuckSpeed = 12,
 	strikeReach = 2.4,
-	jabLeadTime = 0.1,
+	jabLeadTime = 0.06,
 	reactionTime = 0.12,
-	jabSpeedScale = 0.55,
+	jabSpeedScale = 0.4,
 })
 
 local LCG_MOD = 2147483647
@@ -77,6 +78,7 @@ local LCG_MUL = 48271
 local BEHIND_GAP = 0.35
 local ALIGN_TOLERANCE = 0.5
 local OBS_CAPACITY = 64
+local ORBIT_STEP = math.rad(40) -- radians the route-around waypoint advances per tick
 
 local BotBrain = {}
 
@@ -220,6 +222,28 @@ local function clearPuck(bot: Bot, cfg: Config, px: number, pz: number, mx: numb
 	local t = if segLen2 > 1e-9 then math.clamp(((px - mx) * sx + (pz - mz) * sz) / segLen2, 0, 1) else 0
 	local cx, cz = mx + sx * t - px, mz + sz * t - pz
 	if behind < contact and cx * cx + cz * cz < (contact + 0.25) ^ 2 then
+		local ringR = contact + 0.6
+		local ux, uz = mx - px, mz - pz
+		if ux * ux + uz * uz < (ringR + 0.6) ^ 2 then
+			-- Already circling the puck: step the waypoint further around the
+			-- ring toward the staging point. A fixed side waypoint would be
+			-- re-targeted forever once the mallet sits on it.
+			local sign = if lateral < 0 then -1 else 1
+			local bxn, bzn = -dx, -dz
+			local curAngle = math.atan2(uz, ux)
+			local behindAngle = math.atan2(bzn, bxn)
+			local delta = (behindAngle - curAngle + math.pi) % (2 * math.pi) - math.pi
+			if math.abs(delta) > 1e-3 then
+				sign = if delta < 0 then -1 else 1
+			end
+			for _, s in { sign, -sign } do
+				local a = curAngle + s * math.min(math.abs(delta), ORBIT_STEP)
+				local ox, oz = px + math.cos(a) * ringR, pz + math.sin(a) * ringR
+				if reachable(cfg, ox, oz) then
+					return ox, oz
+				end
+			end
+		end
 		local side = if lateral < 0 then -1 else 1
 		local wx = px + perpX * side * (contact + 0.6) - dx * 0.3
 		local wz = pz + perpZ * side * (contact + 0.6) - dz * 0.3
@@ -308,7 +332,7 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 	tx, tz = clampLocal(cfg, tx, tz)
 
 	-- Cap the bot's movement speed.
-	local maxStep = speedCap * cfg.maxMalletSpeed * dt
+	local maxStep = speedCap * cfg.maxMalletStrikeSpeed * dt
 	local dx, dz = tx - mx, tz - mz
 	local dist = math.sqrt(dx * dx + dz * dz)
 	if dist > maxStep and dist > 1e-9 then
