@@ -85,7 +85,7 @@ local config: Config = {
 	surfaceDrag = 0.18, -- crisp glide without runaway chains
 
 	substepDt = 1 / 120,
-	velocityWindowSec = 0.04,
+	velocityWindowSec = 0.025, -- just bridges ~60Hz touch gaps without diluting flicks with rest frames
 
 	pinchMinSpeed = 3,
 	pinchMaxSpeed = 18,

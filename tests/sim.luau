@@ -87,6 +87,26 @@ local function assertInvariants(state: SimState, label: string)
 	end
 end
 
+-- Post-substep overlap invariant: while the puck is live, no active mallet may
+-- overlap it (no phasing, nothing embedded across substeps).
+local OVERLAP_TOL = 1e-3
+local function assertNoOverlap(state: SimState, label: string)
+	if state.goalSide ~= nil then
+		return
+	end
+	local cfg = state.config
+	local contact = cfg.puckRadius + cfg.malletRadius
+	for _, m in state.mallets do
+		if m.active then
+			local gap = distance(state.puckX, state.puckZ, m.x, m.z)
+			check(
+				gap >= contact - OVERLAP_TOL,
+				`{label}: puck overlaps mallet {m.side} (gap {gap}, need {contact}; puck {state.puckX}, {state.puckZ} mallet {m.x}, {m.z})`
+			)
+		end
+	end
+end
+
 -- Park the p2 mallet out of the way at its home.
 local P2_HOME = direct(0, -12)
 
@@ -360,6 +380,55 @@ test("goal corridor: a centered paddle at the goal line leaves a scorable lane",
 	check(scored, "centered paddle walled off the goal")
 end)
 
+test("flick from rest: a single fast target across a puck launches it on the first impact substep", function()
+	local state = TableSim.createState()
+	local m = state.mallets[1]
+	check(m.strikeVX == 0 and m.strikeVZ == 0, "mallet should start at rest")
+	-- Puck 0.17 studs from contact: the very first substep of the flick hits.
+	state.puckX, state.puckZ = 0, m.z - CONTACT - 0.17
+	local events = TableSim.step(state, direct(0, 2), P2_HOME, DT)
+	check(firstEvent(events, "malletHit") ~= nil, "flick never hit on the first substep")
+	check(m.strikeVZ < -40, `first impact used a stale strike velocity ({m.strikeVZ})`)
+	check(state.puckVZ < -40, `dead hit: puck left at vz {state.puckVZ}`)
+	check(math.abs(state.puckVX) < 1e-6, "head-on flick should not bend")
+	assertNoOverlap(state, "flick")
+	assertInvariants(state, "flick")
+
+	-- Following through after the impact never phases into the puck, and the
+	-- launched puck keeps its speed.
+	local s2 = TableSim.createState()
+	local m2 = s2.mallets[1]
+	s2.puckX, s2.puckZ = 0, m2.z - CONTACT - 0.17
+	for i = 1, 6 do
+		local ev = TableSim.step(s2, direct(0, 2), P2_HOME, DT)
+		assertNoOverlap(s2, `flick follow-through {i}`)
+		if i == 1 then
+			check(firstEvent(ev, "malletHit") ~= nil, "second flick missed the first substep")
+		end
+	end
+	check(s2.puckVZ < 0 and TableSim.puckSpeed(s2) > 40, `puck not launched by follow-through ({TableSim.puckSpeed(s2)})`)
+end)
+
+test("strike velocity: quiet substeps between 60Hz touch ticks inherit the rolling window", function()
+	local state = TableSim.createState()
+	local m = state.mallets[1]
+	-- 60Hz touch: the target jumps every other 120Hz substep, 0.5 studs apart.
+	local tz = m.z
+	local minSpeed = math.huge
+	for i = 1, 24 do
+		if i % 2 == 1 then
+			tz -= 0.5
+		end
+		TableSim.step(state, direct(0, tz), P2_HOME, DT)
+		if i >= 6 then
+			minSpeed = math.min(minSpeed, math.sqrt(m.strikeVX ^ 2 + m.strikeVZ ^ 2))
+		end
+	end
+	-- True speed is 30 studs/s. The 0.025s window quantizes it to 20-40, but a
+	-- quiet substep (zero substep velocity) must never read as 0.
+	check(minSpeed >= 19.9, `quiet substeps dropped the strike velocity to {minSpeed}`)
+end)
+
 ----------------------------------------------------------------------------
 -- 2. Chamfered corners & hard-blocker pinch
 ----------------------------------------------------------------------------
@@ -416,6 +485,68 @@ test("rail pinch: mallet pinning puck against side rail slides it, never through
 	end
 	check(distance(state.puckX, state.puckZ, mallet.x, mallet.z) >= CONTACT - 1e-3, "puck still overlapping mallet")
 	check(maxDisplacement > 0.5, `puck froze in pinch (max displacement {maxDisplacement})`)
+end)
+
+test("clamped pinch: a mallet held at the center line never leaves a rail-pinned puck embedded", function()
+	local cfg = TableConfig
+	local wallX = HALF_W - cfg.puckRadius
+	for _, puckZ in { 1.6, 2.0, 2.2, 2.6 } do
+		for _, malletX in { 4.5, 5.2, 5.85 } do
+			local state = TableSim.createState()
+			local m = state.mallets[1]
+			-- Park the mallet on its own boundary (center line), then pin the puck
+			-- on the rail right beside it and keep pressing toward the rail.
+			for _ = 1, 40 do
+				TableSim.step(state, direct(malletX, cfg.malletRadius), P2_HOME, DT)
+			end
+			state.puckX, state.puckZ = wallX, puckZ
+			state.puckVX, state.puckVZ = 0, 0
+			local lastX, lastZ = state.puckX, state.puckZ
+			for i = 1, 240 do
+				TableSim.step(state, direct(cfg.width * 0.75, cfg.malletRadius), P2_HOME, DT)
+				local label = `clamped pinch z {puckZ} x {malletX} step {i}`
+				assertInvariants(state, label)
+				assertNoOverlap(state, label)
+				-- The full-clearance slide stays within one mallet-puck contact
+				-- diameter per substep: never a hop across the mallet.
+				local moved = distance(state.puckX, state.puckZ, lastX, lastZ)
+				check(moved <= CONTACT, `{label}: puck jumped {moved}`)
+				lastX, lastZ = state.puckX, state.puckZ
+			end
+			check(m.z >= cfg.malletRadius - EPS, "mallet crossed the center line")
+		end
+	end
+end)
+
+test("parked finger: a stationary target pressed past a wall-pinned puck adds no phantom strike speed", function()
+	local cfg = TableConfig
+	local wallX = HALF_W - cfg.puckRadius
+	for _, puckZ in { 8, 3, 12 } do
+		local state = TableSim.createState()
+		local m = state.mallets[1]
+		-- Mallet settles beside the rail first.
+		for _ = 1, 40 do
+			TableSim.step(state, direct(4.5, puckZ), P2_HOME, DT)
+		end
+		local peakStrike = 0
+		local peakPuck = 0
+		for i = 1, 240 do
+			-- The puck stays wall-pinned (as if wedged) while the finger is parked
+			-- on a fixed target past it: the mallet is pushed back every substep.
+			state.puckX, state.puckZ = wallX, puckZ
+			state.puckVX, state.puckVZ = 0, 0
+			TableSim.step(state, direct(cfg.width, puckZ), P2_HOME, DT)
+			assertInvariants(state, `parked step {i}`)
+			if i > 20 then
+				peakStrike = math.max(peakStrike, math.sqrt(m.strikeVX ^ 2 + m.strikeVZ ^ 2))
+				peakPuck = math.max(peakPuck, TableSim.puckSpeed(state))
+			end
+		end
+		-- Feeding the strike from the post-pushback motion would read the 110
+		-- studs/s re-advance every substep (clamped to 54) and fling the puck.
+		check(peakStrike < 1, `z {puckZ}: parked finger generated strike speed {peakStrike}`)
+		check(peakPuck <= cfg.pinchMinSpeed + 1e-3, `z {puckZ}: parked finger flung the pinned puck to {peakPuck}`)
+	end
 end)
 
 test("50/50: both mallets hitting a center puck separate it laterally", function()
@@ -677,6 +808,7 @@ test("stress: 10,000 randomized steps (open goals, 50/50s, corners) keep invaria
 			local dt = if math.random() < 0.1 then DT * 3 else DT
 			local events = TableSim.step(state, p1, p2, dt)
 			assertInvariants(state, `stress pass {pass} step {i}`)
+			assertNoOverlap(state, `stress pass {pass} step {i}`)
 			if firstEvent(events, "goal") then
 				check(pass == 1, "goal scored in wall-rally mode")
 				TableSim.placePuck(state, 0, if math.random() < 0.5 then -SERVE_Z else SERVE_Z)
