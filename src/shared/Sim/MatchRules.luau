@@ -7,7 +7,7 @@
 	Phases:
 	  kickoff   - puck held still on its serve spot, mallets free on their halves
 	  playing   - live puck
-	  goalPause - puck held in the scored pocket, goal shockwave plays out
+	  goalPause - puck held in the scored pocket; mallets stay fully controllable
 	  matchOver - winner decided; mallets still move, puck stays in the pocket
 ]]
 
@@ -46,8 +46,8 @@ export type MatchEvent = {
 local WIN_SCORE = 7
 local OPENING_KICKOFF_SEC = 0.75 -- 0 - 0 center faceoff hold
 local SERVE_KICKOFF_SEC = 0.5 -- hold after a goal, on the conceding half
-local GOAL_PAUSE_SEC = 1.1
-local SERVE_Z = 5.5
+local GOAL_PAUSE_SEC = 0.65
+local SERVE_Z = 4.8
 
 local MatchRules = {}
 
@@ -106,7 +106,6 @@ local function onGoal(match: MatchState, scorer: number, matchEvents: { MatchEve
 	end
 	-- Side 1 scores into the -Z goal mouth, side 2 into +Z.
 	local goalZ = if scorer == 1 then -halfL else halfL
-	TableSim.applyShockwave(sim, 0, goalZ)
 	sim.puckHeld = true
 	local goalEvent: MatchEvent = { kind = "goalScored", scorer = scorer, goalX = 0, goalZ = goalZ }
 	table.insert(matchEvents, goalEvent)

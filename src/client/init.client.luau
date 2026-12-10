@@ -40,7 +40,7 @@ local match = MatchRules.createMatch(TableConfig)
 local bot = BotBrain.create(BotBrain.DefaultProfile, os.time())
 local view = TableView.new(tableCFrame, TableConfig)
 local camera = TableCamera.new(tableCFrame, TableConfig)
-local input = TableInput.new(tableCFrame, TableConfig)
+local input = TableInput.new(tableCFrame, TableConfig, match.sim)
 
 -- Minimal top-right dev HUD (right margin only, no cards)
 local MONO = Enum.Font.RobotoMono

@@ -1,7 +1,11 @@
 --!strict
 -- Single-touch + mouse collector producing TableSim.MalletInput.
---   DIRECT: mallet target = pointer projected onto the table plane.
---   PAD:    relative drag; 0.45 * ViewportSize.Y of drag spans half the table.
+--   DIRECT: mallet target = pointer projected onto the table plane. Touch only:
+--           the ray is cast TOUCH_LIFT_FRACTION * ViewportSize.Y above the
+--           finger so the mallet stays visible; the mouse is exact.
+--   PAD:    relative drag into a persistent, clamped table target (never a
+--           per-frame delta, so fast swipes can't drop distance).
+--           PAD_VIEWPORT_FRACTION * ViewportSize.Y of drag spans the table width.
 
 local GuiService = game:GetService("GuiService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -12,6 +16,7 @@ local TableSim = require(ReplicatedStorage.Shared.Sim.TableSim)
 
 type Config = TableConfig.Config
 type MalletInput = TableSim.MalletInput
+type SimState = TableSim.SimState
 
 export type Mode = "DIRECT" | "PAD"
 
@@ -22,11 +27,14 @@ export type TableInput = {
 	destroy: () -> (),
 }
 
-local PAD_VIEWPORT_FRACTION = 0.45
+local PAD_VIEWPORT_FRACTION = 0.32 -- thumb travel (of ViewportSize.Y) that spans the table width
+local TOUCH_LIFT_FRACTION = 0.045 -- constant upward ray offset for touch DIRECT
+local PLAYER_SIDE = 1
 
 local TableInput = {}
 
-function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
+-- `sim` is read (never written) for the player mallet's position and teleportCount.
+function TableInput.new(tableCFrame: CFrame, config: Config?, sim: SimState): TableInput
 	local cfg: Config = config or TableConfig
 	local mode: Mode = "DIRECT"
 
@@ -38,7 +46,17 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 
 	local hasTarget = false
 	local targetX, targetZ = 0, 0
-	local padDX, padDZ = 0, 0
+
+	-- Persistent PAD target in table-local studs, always inside the player's bounds.
+	local padTargetX, padTargetZ = 0, 0
+	local seenTeleport = sim.teleportCount
+
+	local function syncPadToMallet()
+		local mallet = sim.mallets[PLAYER_SIDE]
+		padTargetX, padTargetZ = mallet.x, mallet.z
+		seenTeleport = sim.teleportCount
+	end
+	syncPadToMallet()
 
 	local connections: { RBXScriptConnection } = {}
 
@@ -49,12 +67,16 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 		return Vector2.new(position.X + inset.X, position.Y + inset.Y)
 	end
 
-	local function setDirectTarget(viewportPos: Vector2)
+	local function setDirectTarget(viewportPos: Vector2, isTouch: boolean)
 		local camera = workspace.CurrentCamera
 		if camera == nil then
 			return
 		end
-		local ray = camera:ViewportPointToRay(viewportPos.X, viewportPos.Y)
+		local y = viewportPos.Y
+		if isTouch then
+			y -= TOUCH_LIFT_FRACTION * camera.ViewportSize.Y
+		end
+		local ray = camera:ViewportPointToRay(viewportPos.X, y)
 		local normal = tableCFrame.UpVector
 		local denom = ray.Direction:Dot(normal)
 		if math.abs(denom) < 1e-6 then
@@ -76,9 +98,13 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 			return
 		end
 		-- Uniform scale: screen right = +X, screen down (+Y) = +Z (toward player).
-		local scale = (cfg.length * 0.5) / (PAD_VIEWPORT_FRACTION * camera.ViewportSize.Y)
-		padDX += deltaPx.X * scale
-		padDZ += deltaPx.Y * scale
+		local scale = cfg.width / (PAD_VIEWPORT_FRACTION * camera.ViewportSize.Y)
+		padTargetX, padTargetZ = TableSim.clampMalletTarget(
+			sim,
+			PLAYER_SIDE,
+			padTargetX + deltaPx.X * scale,
+			padTargetZ + deltaPx.Y * scale
+		)
 	end
 
 	local function clearTouch()
@@ -98,13 +124,15 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 					activeTouch = input
 					local pos = toViewport(input.Position)
 					lastTouchPos = pos
+					syncPadToMallet()
 					if mode == "DIRECT" then
-						setDirectTarget(pos)
+						setDirectTarget(pos, true)
 					end
 				end
 			elseif inputType == Enum.UserInputType.MouseButton1 then
 				mouseDragging = true
 				lastMousePos = toViewport(input.Position)
+				syncPadToMallet()
 			end
 		end)
 	)
@@ -115,7 +143,7 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 			if activeTouch ~= nil and input == activeTouch then
 				local pos = toViewport(input.Position)
 				if mode == "DIRECT" then
-					setDirectTarget(pos)
+					setDirectTarget(pos, true)
 				elseif lastTouchPos then
 					addPadDelta(pos - lastTouchPos)
 				end
@@ -166,14 +194,16 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 
 	return {
 		getInput = function(): MalletInput?
+			if sim.teleportCount ~= seenTeleport then
+				-- Serve/rematch snapped the mallets: don't drag the old target along.
+				syncPadToMallet()
+			end
 			if mode == "PAD" then
-				local dx, dz = padDX, padDZ
-				padDX, padDZ = 0, 0
-				return { mode = "pad", deltaX = dx, deltaZ = dz }
+				return { mode = "direct", targetX = padTargetX, targetZ = padTargetZ }
 			end
 			if usesMouse() then
-				-- GetMouseLocation is already in viewport coordinates.
-				setDirectTarget(UserInputService:GetMouseLocation())
+				-- GetMouseLocation is already in viewport coordinates; the mouse is exact.
+				setDirectTarget(UserInputService:GetMouseLocation(), false)
 			end
 			if hasTarget then
 				return { mode = "direct", targetX = targetX, targetZ = targetZ }
@@ -185,7 +215,7 @@ function TableInput.new(tableCFrame: CFrame, config: Config?): TableInput
 		end,
 		setMode = function(newMode: Mode)
 			mode = newMode
-			padDX, padDZ = 0, 0
+			syncPadToMallet()
 			local touch = activeTouch
 			lastTouchPos = if touch then toViewport(touch.Position) else nil
 		end,

@@ -12,8 +12,10 @@
 	goalWidth in the end walls leading into a pocket goalPocketDepth deep.
 
 	Substep order (hard-blocker ordering):
-	  1. mallets move (input or shockwave), clamped inside their half
-	  2. resolveMalletPuck: swept puck-vs-mallet impacts + 50/50 separation
+	  1. mallets move toward their input targets (maxMalletMoveSpeed), clamped
+	     inside their half
+	  2. resolveMalletPuck: swept puck-vs-mallet impacts, then any residual
+	     overlap pushes only the mallet back; 50/50 separation
 	  3. resolveWallsAndChamfers + resolveGoalposts (+ goal detection)
 	  4. resolveWallPinch: a puck held by a wall never moves through a mallet;
 	     only the mallet is pushed back, the puck gets a bounded wall slide
@@ -48,12 +50,10 @@ export type MalletState = {
 	targetZ: number,
 	homeX: number,
 	homeZ: number,
-	-- Rolling strike velocity over config.velocityWindowSec
+	-- Rolling strike velocity over config.velocityWindowSec, clamped to
+	-- config.maxMalletStrikeSpeed (impact impulse only; not movement)
 	strikeVX: number,
 	strikeVZ: number,
-	-- Goal shockwave knockback velocity
-	shockVX: number,
-	shockVZ: number,
 	minX: number,
 	maxX: number,
 	minZ: number,
@@ -78,8 +78,6 @@ export type SimState = {
 	puckHeld: boolean,
 	-- Side that scored while the puck sits in a goal pocket (nil while live).
 	goalSide: number?,
-	-- Seconds of shockwave motion left; overrides mallet input while > 0.
-	shockwaveTimer: number,
 	-- Incremented on every discontinuous reset so renderers can snap.
 	teleportCount: number,
 	stallTimer: number,
@@ -173,8 +171,6 @@ local function newMallet(cfg: Config, side: number, active: boolean): MalletStat
 		homeZ = homeZ,
 		strikeVX = 0,
 		strikeVZ = 0,
-		shockVX = 0,
-		shockVZ = 0,
 		minX = -halfW + r,
 		maxX = halfW - r,
 		minZ = minZ,
@@ -194,7 +190,6 @@ local function resetMalletTo(state: SimState, m: MalletState, x: number, z: numb
 	m.prevX, m.prevZ = x, z
 	m.targetX, m.targetZ = x, z
 	m.strikeVX, m.strikeVZ = 0, 0
-	m.shockVX, m.shockVZ = 0, 0
 	m.histHead = 1
 	m.histCount = 1
 	m.histX[1] = x
@@ -254,7 +249,7 @@ local function updateStrikeVelocity(m: MalletState, now: number, cfg: Config)
 	local vx = (m.x - m.histX[best]) / age
 	local vz = (m.z - m.histZ[best]) / age
 	local s2 = vx * vx + vz * vz
-	local maxSpeed = cfg.maxMalletSpeed
+	local maxSpeed = cfg.maxMalletStrikeSpeed
 	if s2 > maxSpeed * maxSpeed then
 		local k = maxSpeed / math.sqrt(s2)
 		vx *= k
@@ -264,12 +259,13 @@ local function updateStrikeVelocity(m: MalletState, now: number, cfg: Config)
 	m.strikeVZ = vz
 end
 
--- Kinematic: move straight toward the target, capped only by max speed.
+-- Kinematic: move straight toward the target, capped only by the (high)
+-- tracking speed so the mallet never visibly lags the finger/cursor.
 local function moveMalletToTarget(m: MalletState, h: number, cfg: Config)
 	local dx = m.targetX - m.x
 	local dz = m.targetZ - m.z
 	local dist = math.sqrt(dx * dx + dz * dz)
-	local maxStep = cfg.maxMalletSpeed * h
+	local maxStep = cfg.maxMalletMoveSpeed * h
 	if dist <= maxStep then
 		m.x = m.targetX
 		m.z = m.targetZ
@@ -278,26 +274,6 @@ local function moveMalletToTarget(m: MalletState, h: number, cfg: Config)
 		m.x += dx * k
 		m.z += dz * k
 	end
-end
-
--- Shockwave: ballistic knockback with exponential damping, clamped inside
--- the mallet's half (velocity into a clamped boundary is cancelled).
-local function moveMalletShockwave(state: SimState, m: MalletState, h: number)
-	local cfg = state.config
-	local nx = m.x + m.shockVX * h
-	local nz = m.z + m.shockVZ * h
-	local cx, cz = clampMalletPosition(cfg, m, nx, nz)
-	if math.abs(cx - nx) > 1e-9 then
-		m.shockVX = 0
-	end
-	if math.abs(cz - nz) > 1e-9 then
-		m.shockVZ = 0
-	end
-	m.x, m.z = cx, cz
-	local damp = math.exp(-cfg.shockwaveDamping * h)
-	m.shockVX *= damp
-	m.shockVZ *= damp
-	m.targetX, m.targetZ = m.x, m.z
 end
 
 ----------------------------------------------------------------------------
@@ -498,17 +474,33 @@ local function separateLaterally(state: SimState): boolean
 	return true
 end
 
--- Residual overlap after the sweep (e.g. the mallet accelerated faster than
--- its rolling velocity): push the free puck out and make sure it separates.
-local function separateFromMallets(state: SimState, events: { SimEvent }, contacted: { boolean })
+-- Residual overlap between a free puck and a mallet (the mallet kept moving
+-- after the impact, e.g. a 110 stud/s follow-through). The puck is never
+-- shoved: only the mallet is pushed back behind
+-- puckPos - normal * (puckRadius + malletRadius), clamped to its half/walls.
+-- Only if the mallet cannot retreat any further (clamped against its own
+-- boundary) is the puck projected out instead. Returns true if the puck moved.
+local function separateMalletFromPuck(state: SimState, m: MalletState, events: { SimEvent }): boolean
 	local cfg = state.config
 	local contact = cfg.puckRadius + cfg.malletRadius
+	local nx, nz = normalize(state.puckX - m.x, state.puckZ - m.z, 0, forwardZ(m.side))
+	-- No-op unless the puck is genuinely approaching the mallet's face.
+	bounceOffMallet(state, m, nx, nz, events)
+
+	m.x, m.z = clampMalletPosition(cfg, m, state.puckX - nx * contact, state.puckZ - nz * contact)
+	if not overlapsMallet(state, m, CONTACT_EPS) then
+		return false
+	end
+	nx, nz = normalize(state.puckX - m.x, state.puckZ - m.z, nx, nz)
+	state.puckX = m.x + nx * contact
+	state.puckZ = m.z + nz * contact
+	return true
+end
+
+local function separateFromMallets(state: SimState, events: { SimEvent }, contacted: { boolean })
 	for i, m in state.mallets do
 		if m.active and overlapsMallet(state, m, 0) then
-			local nx, nz = normalize(state.puckX - m.x, state.puckZ - m.z, 0, forwardZ(m.side))
-			state.puckX = m.x + nx * contact
-			state.puckZ = m.z + nz * contact
-			bounceOffMallet(state, m, nx, nz, events)
+			separateMalletFromPuck(state, m, events)
 			contacted[i] = true
 		end
 	end
@@ -711,13 +703,11 @@ local function resolveWallPinch(state: SimState, m: MalletState, h: number, even
 	local rawNX, rawNZ = wallContactNormal(cfg, state.puckX, state.puckZ)
 
 	if rawNX == 0 and rawNZ == 0 then
-		-- Free overlap (no wall behind the puck): push the puck out.
-		local nx, nz = normalize(dx, dz, 0, forwardZ(m.side))
-		state.puckX = m.x + nx * contact
-		state.puckZ = m.z + nz * contact
-		bounceOffMallet(state, m, nx, nz, events)
-		resolveWallsAndChamfers(state, nil)
-		resolveGoalposts(state, nil)
+		-- Free overlap (no wall behind the puck): the mallet retreats.
+		if separateMalletFromPuck(state, m, events) then
+			resolveWallsAndChamfers(state, nil)
+			resolveGoalposts(state, nil)
+		end
 		return
 	end
 
@@ -804,20 +794,12 @@ local function substep(state: SimState, h: number, events: { SimEvent })
 	local cfg = state.config
 	state.time += h
 
-	local shocking = state.shockwaveTimer > 0
 	for _, m in state.mallets do
 		if m.active then
 			m.prevX = m.x
 			m.prevZ = m.z
-			if shocking then
-				moveMalletShockwave(state, m, h)
-			else
-				moveMalletToTarget(m, h, cfg)
-			end
+			moveMalletToTarget(m, h, cfg)
 		end
-	end
-	if shocking then
-		state.shockwaveTimer = math.max(state.shockwaveTimer - h, 0)
 	end
 
 	if state.goalSide ~= nil then
@@ -890,7 +872,6 @@ function TableSim.createState(config: Config?): SimState
 		mallets = { newMallet(cfg, 1, true), newMallet(cfg, 2, not cfg.wallRallyMode) },
 		puckHeld = false,
 		goalSide = nil,
-		shockwaveTimer = 0,
 		teleportCount = 0,
 		stallTimer = 0,
 		serveCount = 0,
@@ -907,12 +888,17 @@ function TableSim.resetMallets(state: SimState)
 	for _, m in state.mallets do
 		resetMalletTo(state, m, m.homeX, m.homeZ)
 	end
-	state.shockwaveTimer = 0
 	state.teleportCount += 1
 end
 
 function TableSim.puckSpeed(state: SimState): number
 	return math.sqrt(state.puckVX * state.puckVX + state.puckVZ * state.puckVZ)
+end
+
+-- Clamp a would-be target for `side`'s mallet to its half, walls and chamfers
+-- (the same clamp the sim applies to input targets).
+function TableSim.clampMalletTarget(state: SimState, side: number, x: number, z: number): (number, number)
+	return clampMalletPosition(state.config, state.mallets[side], x, z)
 end
 
 -- True if (x, z) is a legal puck center (playing surface or goal pocket).
@@ -950,28 +936,6 @@ function TableSim.isMalletInBounds(cfg: Config, m: MalletState, eps: number?): b
 		and math.abs(m.x) + math.abs(m.z) <= chamferLimit(cfg, cfg.malletRadius) + tol
 end
 
--- Goal shockwave: radial knockback on both mallets away from (originX, originZ),
--- inversely scaled by distance. Overrides mallet input for shockwaveDuration.
-function TableSim.applyShockwave(state: SimState, originX: number, originZ: number)
-	local cfg = state.config
-	for _, m in state.mallets do
-		if m.active then
-			local dx, dz = m.x - originX, m.z - originZ
-			local dist = math.sqrt(dx * dx + dz * dz)
-			-- Fallback: straight away from the goal end, toward the table center.
-			local nx, nz = normalize(dx, dz, 0, -signOf(originZ))
-			local speed = math.clamp(
-				cfg.shockwaveStrength / (dist + cfg.shockwaveSoftening),
-				cfg.shockwaveMinSpeed,
-				cfg.shockwaveMaxSpeed
-			)
-			m.shockVX = nx * speed
-			m.shockVZ = nz * speed
-		end
-	end
-	state.shockwaveTimer = cfg.shockwaveDuration
-end
-
 function TableSim.step(state: SimState, p1Input: MalletInput?, p2Input: MalletInput?, dt: number): { SimEvent }
 	local events: { SimEvent } = {}
 	if not isFinite(dt) or dt <= 0 then
@@ -979,12 +943,10 @@ function TableSim.step(state: SimState, p1Input: MalletInput?, p2Input: MalletIn
 	end
 
 	local cfg = state.config
-	if state.shockwaveTimer <= 0 then
-		applyInput(cfg, p1Input, state.mallets[1])
-		local opponent = state.mallets[2]
-		if opponent.active then
-			applyInput(cfg, p2Input, opponent)
-		end
+	applyInput(cfg, p1Input, state.mallets[1])
+	local opponent = state.mallets[2]
+	if opponent.active then
+		applyInput(cfg, p2Input, opponent)
 	end
 
 	local count = math.clamp(math.ceil(dt / cfg.substepDt - 1e-6), 1, MAX_SUBSTEPS)

@@ -1,7 +1,10 @@
 --!strict
 -- Tilted, low-FOV camera behind +Z looking toward -Z. Distance is solved from
--- ViewportSize and FieldOfView so all table corners stay framed with a ~6%
--- margin on any aspect ratio.
+-- ViewportSize and FieldOfView so the playing surface (+-halfW, +-halfL) fills
+-- the screen on any aspect ratio. The goal pockets are deliberately NOT framed.
+-- Margins are asymmetric: tight at the top, with extra room at the bottom so a
+-- touch-DIRECT finger (ray lifted 0.045 * ViewportSize.Y) can still reach the
+-- near goal line.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -16,10 +19,12 @@ export type TableCamera = {
 
 local FIELD_OF_VIEW = 40
 local PITCH = math.rad(56) -- downward tilt from horizontal
-local MARGIN = 0.06 -- fraction of viewport on each edge
+-- Fractions of the viewport left empty on each edge.
+local MARGIN_TOP = 0.02
+local MARGIN_BOTTOM = 0.06
+local MARGIN_SIDE = 0.025
 local SEARCH_ITERATIONS = 40
-local CENTERING_PASSES = 6
-local POCKET_WALL = 0.3 -- matches TableView's pocket wall thickness
+local CENTERING_PASSES = 12
 
 local TableCamera = {}
 
@@ -27,24 +32,21 @@ local function solveLocalCFrame(viewport: Vector2, cfg: Config): CFrame
 	local aspect = viewport.X / viewport.Y
 	local tanV = math.tan(math.rad(FIELD_OF_VIEW) * 0.5)
 	local tanH = tanV * aspect
-	local limit = 1 - MARGIN * 2
+	-- Allowed NDC window ([-1, 1] spans the viewport, so a fraction f is 2f).
+	local limitX = 1 - MARGIN_SIDE * 2
+	local minLimitY = -1 + MARGIN_BOTTOM * 2
+	local maxLimitY = 1 - MARGIN_TOP * 2
 
 	local forward = Vector3.new(0, -math.sin(PITCH), -math.cos(PITCH))
 	local right = Vector3.new(1, 0, 0)
 	local up = right:Cross(forward)
 
-	local outerW = cfg.width * 0.5 + cfg.railThickness
-	local outerL = cfg.length * 0.5 + cfg.railThickness
+	local halfW = cfg.width * 0.5
+	local halfL = cfg.length * 0.5
 	local points: { Vector3 } = {}
 	for _, sx in { -1, 1 } do
 		for _, sz in { -1, 1 } do
-			table.insert(points, Vector3.new(sx * outerW, 0, sz * outerL))
-			table.insert(points, Vector3.new(sx * outerW, cfg.railHeight, sz * outerL))
-			-- Shallow goal pockets poke slightly past the end rails.
-			local pocketX = sx * (cfg.goalWidth * 0.5 + POCKET_WALL)
-			local pocketZ = sz * (cfg.length * 0.5 + cfg.goalPocketDepth + POCKET_WALL)
-			table.insert(points, Vector3.new(pocketX, 0, pocketZ))
-			table.insert(points, Vector3.new(pocketX, cfg.railHeight * 0.6, pocketZ))
+			table.insert(points, Vector3.new(sx * halfW, 0, sz * halfL))
 		end
 	end
 
@@ -63,7 +65,7 @@ local function solveLocalCFrame(viewport: Vector2, cfg: Config): CFrame
 			local ndcY = rel:Dot(up) / (depth * tanV)
 			minY = math.min(minY, ndcY)
 			maxY = math.max(maxY, ndcY)
-			if math.abs(ndcX) > limit or math.abs(ndcY) > limit then
+			if math.abs(ndcX) > limitX or ndcY < minLimitY or ndcY > maxLimitY then
 				fits = false
 			end
 		end
@@ -83,12 +85,14 @@ local function solveLocalCFrame(viewport: Vector2, cfg: Config): CFrame
 		return hi
 	end
 
-	-- Re-aim along the table so the framed content is vertically centered.
+	-- Re-aim along the table so the surface is centered inside the (asymmetric)
+	-- vertical window, which leaves the larger margin at the bottom.
+	local windowCenterY = (minLimitY + maxLimitY) * 0.5
 	local targetZ = 0
 	local distance = solveDistance(Vector3.zero)
 	for _ = 1, CENTERING_PASSES do
 		local _, minY, maxY = evaluate(Vector3.new(0, 0, targetZ), distance)
-		targetZ -= (minY + maxY) * 0.5 * outerL * 0.5
+		targetZ -= ((minY + maxY) * 0.5 - windowCenterY) * halfL * 0.5
 		distance = solveDistance(Vector3.new(0, 0, targetZ))
 	end
 
