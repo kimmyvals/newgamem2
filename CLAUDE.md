@@ -11,11 +11,13 @@
      Residual mallet-puck overlap moves only the mallet (path backoff, then push-out).
    - `MatchRules`: first-to-7 phases (`kickoff`/`playing`/`goalPause` 0.65s/`matchOver`), serves,
      score; `step(match, p1, p2, dt) -> (simEvents, matchEvents)`.
-   - `BotBrain`: deterministic bot (seeded LCG). `BotProfile` is pure data (future ELO tiers);
+   - `BotBrain`: deterministic bot (seeded LCG). `BotProfile` is pure data; `ROSTER` = 5-bot ladder
+     `1 CHASER`..`5 SHARK` (`getProfile`, `setProfile`, `bankWallZ` exact 1-rail math);
      `computeInput(bot, sim, match, side, dt)` plays either side.
 2. `src/client/` — view/input/camera/runner that read and drive the sim (`TableView`,
    `TableCamera`, `TableInput`, `LocalRunner` = player vs `BotBrain` via `MatchRules`,
-   `init.client.luau` = barebones right-margin HUD). Snap interpolation on `sim.teleportCount`.
+   `TableAudio` = event-driven sounds, every `SOUND_SLOTS` id `""` (silent) until real ids are pasted,
+   `init.client.luau` = barebones right-margin HUD + `BOT:` cycle). Snap interpolation on `sim.teleportCount`.
 3. `src/server/` — future authority (match/table sim, DataStore, ELO). Placeholder for now.
 
 ## Coordinates (table-local XZ plane)

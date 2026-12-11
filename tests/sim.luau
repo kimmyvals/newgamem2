@@ -928,7 +928,7 @@ type BotMatchStats = {
 local function runBotMatch(seed1: number, seed2: number): (number, number, number, number, number, BotMatchStats)
 	local match = MatchRules.createMatch()
 	local bot1 = BotBrain.create(nil, seed1)
-	local bot2 = BotBrain.create(BotBrain.Profiles.Medium, seed2)
+	local bot2 = BotBrain.create(BotBrain.getProfile("WALL"), seed2)
 	local ticks = 0
 	local still, maxStill = 0, 0
 	local hits = 0
@@ -980,8 +980,8 @@ test("bot vs bot: deterministic first-to-7 match finishes cleanly", function()
 	check(aTicks <= TICK_CAP * 0.75, `bot match took {aTicks} ticks: not well inside the {TICK_CAP} cap`)
 	local b1, b2, bTicks, bWinner = runBotMatch(17, 36)
 	check(a1 == b1 and a2 == b2 and aTicks == bTicks and aWinner == bWinner, "same seeds produced different matches")
-	-- Medium positions against maxMalletStrikeSpeed (42), not the 100 tracking cap.
-	check(aPeak >= 38 and aPeak <= 42, `Medium bot peak speed {aPeak} outside 38-42 studs/s`)
+	-- WALL positions against maxMalletStrikeSpeed (42), not the 100 tracking cap.
+	check(aPeak >= 38 and aPeak <= 42, `WALL bot peak speed {aPeak} outside 38-42 studs/s`)
 
 	-- Serves/clears and routine rally hits stay fair, not constant lasers.
 	check(#aStats.serveSpeeds >= 7, "too few serves recorded")
@@ -997,9 +997,9 @@ test("bot vs bot: deterministic first-to-7 match finishes cleanly", function()
 	)
 end)
 
-test("bot serve: Medium's opening serve against an idle player leaves below 50", function()
+test("bot serve: WALL's opening serve against an idle player leaves below 50", function()
 	local match = MatchRules.createMatch()
-	local bot = BotBrain.create(BotBrain.Profiles.Medium, 7)
+	local bot = BotBrain.create(BotBrain.getProfile("WALL"), 7)
 	local serve: SimEvent? = nil
 	for _ = 1, math.ceil(4 / DT) do
 		local simEvents = MatchRules.step(match, nil, BotBrain.computeInput(bot, match.sim, match, 2, DT), DT)
@@ -1011,6 +1011,541 @@ test("bot serve: Medium's opening serve against an idle player leaves below 50",
 	check(serve ~= nil and serve.side == 2, "bot never served the opening faceoff")
 	local speed = (serve :: SimEvent).speed
 	check(speed >= 32 and speed < 50, `opening serve left at {speed}, expected 32-50`)
+end)
+
+----------------------------------------------------------------------------
+-- 4b. Five-bot personality ladder
+----------------------------------------------------------------------------
+
+type BotProfile = BotBrain.BotProfile
+
+local ROSTER_IDS = { "CHASER", "RUSHER", "WALL", "BANKER", "SHARK" }
+local FLAT_RAIL_X = HALF_W - TableConfig.puckRadius
+local FLAT_RAIL_Z = HALF_L - TableConfig.cornerChamfer - TableConfig.puckRadius
+
+type LadderStats = {
+	score: { number },
+	winner: number,
+	ticks: number,
+	peak: { number },
+	absZ: { number },
+	offensive: { number },
+	deliberateBanks: { number },
+	railFirst: { number },
+	maxBait: { number },
+	minBaitGap: { number },
+	trapHits: { number },
+}
+
+-- Full first-to-7 match between two roster profiles with every invariant
+-- checked each tick: finite, in bounds, no overlap, bot commands within the
+-- profile's legal speed, and no dead puck for 3s.
+local function runLadderMatch(p1: BotProfile, p2: BotProfile, seed1: number, seed2: number, tickCap: number): LadderStats
+	local match = MatchRules.createMatch()
+	local bots = { BotBrain.create(p1, seed1), BotBrain.create(p2, seed2) }
+	local stats: LadderStats = {
+		score = { 0, 0 },
+		winner = 0,
+		ticks = 0,
+		peak = { 0, 0 },
+		absZ = { 0, 0 },
+		offensive = { 0, 0 },
+		deliberateBanks = { 0, 0 },
+		railFirst = { 0, 0 },
+		maxBait = { 0, 0 },
+		minBaitGap = { math.huge, math.huge },
+		trapHits = { 0, 0 },
+	}
+	local still, maxStill, playTicks = 0, 0, 0
+	local baitRun = { 0, 0 }
+	local lastBaitStart = { -math.huge, -math.huge }
+	-- Offensive strike awaiting its first rail/mallet/goal contact.
+	local pendingSide: number? = nil
+	local pendingBank = false
+	while match.phase ~= "matchOver" and stats.ticks < tickCap do
+		local inputs = {}
+		local modes = {}
+		local banks = {}
+		-- A controlled drive: slow puck on the striker's own half (not a
+		-- chase-back or a scramble).
+		local slowPuck = TableSim.puckSpeed(match.sim) < 14
+		local controlled = { slowPuck and match.sim.puckZ > 0, slowPuck and match.sim.puckZ < 0 }
+		for side = 1, 2 do
+			local bot = bots[side]
+			local prevMode = bot.mode
+			local input = BotBrain.computeInput(bot, match.sim, match, side, DT)
+			inputs[side] = input
+			modes[side] = bot.mode
+			banks[side] = bot.lastShotBank
+			if input.mode == "direct" then
+				local m = match.sim.mallets[side]
+				check(finite(input.targetX) and finite(input.targetZ), `{bot.profile.id} emitted a NaN target`)
+				stats.peak[side] = math.max(stats.peak[side], distance(input.targetX, input.targetZ, m.x, m.z) / DT)
+			end
+			if bot.mode == "bait" then
+				if prevMode ~= "bait" then
+					local now = stats.ticks * DT
+					stats.minBaitGap[side] = math.min(stats.minBaitGap[side], now - lastBaitStart[side])
+					lastBaitStart[side] = now
+				end
+				baitRun[side] += DT
+				stats.maxBait[side] = math.max(stats.maxBait[side], baitRun[side])
+			else
+				baitRun[side] = 0
+			end
+		end
+		local simEvents = MatchRules.step(match, inputs[1], inputs[2], DT)
+		stats.ticks += 1
+		for _, event in simEvents do
+			if event.kind == "malletHit" then
+				local side = event.side :: number
+				if modes[side] == "trap" then
+					stats.trapHits[side] += 1
+				end
+				if (modes[side] == "clear" or modes[side] == "snap") and controlled[side] then
+					stats.offensive[side] += 1
+					pendingSide, pendingBank = side, banks[side]
+				else
+					pendingSide = nil
+				end
+			elseif event.kind == "wallHit" and pendingSide then
+				local side = pendingSide :: number
+				local flatRail = math.abs(math.abs(event.x) - FLAT_RAIL_X) < 0.05 and math.abs(event.z) < FLAT_RAIL_Z
+				if flatRail then
+					stats.railFirst[side] += 1
+					if pendingBank then
+						stats.deliberateBanks[side] += 1
+					end
+				end
+				pendingSide = nil
+			elseif event.kind == "goal" then
+				pendingSide = nil
+			end
+		end
+		local label = `{p1.id} v {p2.id} tick {stats.ticks}`
+		assertInvariants(match.sim, label)
+		assertNoOverlap(match.sim, label)
+		if match.phase == "playing" then
+			playTicks += 1
+			for side = 1, 2 do
+				stats.absZ[side] += math.abs(match.sim.mallets[side].z)
+			end
+			if TableSim.puckSpeed(match.sim) < 0.5 then
+				still += DT
+				maxStill = math.max(maxStill, still)
+			else
+				still = 0
+			end
+		end
+	end
+	check(
+		match.phase == "matchOver",
+		`{p1.id} v {p2.id} did not finish within {tickCap} ticks ({match.p1Score} - {match.p2Score})`
+	)
+	check(maxStill < 3, `{p1.id} v {p2.id}: puck stalled for {maxStill}s`)
+	for side, profile in { p1, p2 } do
+		local legal = profile.speedScale * TableConfig.maxMalletStrikeSpeed + 1e-6
+		check(stats.peak[side] <= legal, `{profile.id} commanded {stats.peak[side]} studs/s (> {legal})`)
+		stats.absZ[side] /= math.max(playTicks, 1)
+	end
+	stats.score = { match.p1Score, match.p2Score }
+	stats.winner = match.winner or 0
+	return stats
+end
+
+test("bot ladder: ROSTER order, getProfile, default WALL, setProfile resets transient state", function()
+	check(#BotBrain.ROSTER == 5, `ROSTER has {#BotBrain.ROSTER} bots`)
+	for i, id in ROSTER_IDS do
+		local profile = BotBrain.ROSTER[i]
+		check(profile.id == id and profile.tier == i, `ROSTER[{i}] is {profile.id}, expected {id}`)
+		check(profile.name == `{i} {id}`, `ROSTER[{i}] label '{profile.name}'`)
+		check(BotBrain.getProfile(id) == profile and BotBrain.getProfile(profile.name) == profile, `getProfile({id})`)
+		check(profile.reactionTime > 0, `{id} has no reaction delay`)
+		check(profile.speedScale <= 1, `{id} may move faster than maxMalletStrikeSpeed`)
+	end
+	check(not pcall(BotBrain.getProfile, "NOPE"), "getProfile accepted an unknown id")
+	check(BotBrain.create().profile.id == "WALL", "create() without a profile is not WALL")
+
+	-- Dirty a SHARK's transient state mid-rally, then swap it out.
+	local match = MatchRules.createMatch()
+	local bot = BotBrain.create(BotBrain.getProfile("SHARK"), 3)
+	match.phase = "playing"
+	match.sim.puckHeld = false
+	TableSim.placePuck(match.sim, 1, -5)
+	for _ = 1, 30 do
+		MatchRules.step(match, direct(0, 10), BotBrain.computeInput(bot, match.sim, match, 2, DT), DT)
+	end
+	check(bot.obsCount > 0 and bot.mode ~= "home", "SHARK never engaged the slow puck")
+	bot.baitTimer, bot.pullTimer, bot.commitTimer, bot.lockTimer = 0.1, 0.1, 0.1, 0.1
+	bot.laneCount, bot.serving = 3, true
+	local rng = bot.rng
+	BotBrain.setProfile(bot, BotBrain.getProfile("RUSHER"))
+	check(bot.profile.id == "RUSHER", "setProfile did not swap the profile")
+	check(bot.rng == rng, "setProfile reseeded the bot")
+	check(bot.obsCount == 0 and bot.mode == "home", "setProfile kept stale perception")
+	check(
+		bot.baitTimer == 0 and bot.pullTimer == 0 and bot.commitTimer == 0 and bot.lockTimer == 0,
+		"setProfile kept a stale bait/trap/commit/aim plan"
+	)
+	check(bot.laneCount == 0 and BotBrain.laneBias(bot) == 0 and not bot.serving, "setProfile kept anti-spam/serve memory")
+	for _ = 1, 240 do
+		local input = BotBrain.computeInput(bot, match.sim, match, 2, DT)
+		MatchRules.step(match, direct(0, 10), input, DT)
+		assertInvariants(match.sim, "after setProfile")
+	end
+end)
+
+local ladderResults: { [string]: LadderStats } = {}
+local function ladderKey(a: string, b: string, seed: number): string
+	return `{a}|{b}|{seed}`
+end
+
+test("bot ladder: all pairings + WALL/SHARK mirrors finish legally, stall-free, higher tiers win", function()
+	local seeds = { { 11, 29 }, { 41, 5 } }
+	local crossWins, crossGames = 0, 0
+	for i = 1, 5 do
+		for j = 1, 5 do
+			local mirror = i == j and (ROSTER_IDS[i] == "WALL" or ROSTER_IDS[i] == "SHARK")
+			if i ~= j or mirror then
+				for s, seed in seeds do
+					-- Each pairing plays once from each side.
+					if i < j or mirror or s == 2 then
+						local pa, pb = BotBrain.ROSTER[i], BotBrain.ROSTER[j]
+						local result = runLadderMatch(pa, pb, seed[1], seed[2], 60000)
+						ladderResults[ladderKey(pa.id, pb.id, s)] = result
+						if i ~= j then
+							crossGames += 1
+							local higher = if i > j then 1 else 2
+							if result.winner == higher then
+								crossWins += 1
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	check(crossGames == 30, `expected 30 cross-tier games, ran {crossGames}`)
+	check(crossWins >= 26, `higher tier won only {crossWins}/{crossGames} cross-tier games`)
+
+	-- The boss reliably beats the easy bot from either side, across seeds.
+	local sharkWins = 0
+	for _, seed in { { 11, 29 }, { 41, 5 }, { 3, 77 }, { 101, 202 } } do
+		local a = runLadderMatch(BotBrain.getProfile("SHARK"), BotBrain.getProfile("CHASER"), seed[1], seed[2], 60000)
+		local b = runLadderMatch(BotBrain.getProfile("CHASER"), BotBrain.getProfile("SHARK"), seed[2], seed[1], 60000)
+		sharkWins += (if a.winner == 1 then 1 else 0) + (if b.winner == 2 then 1 else 0)
+	end
+	check(sharkWins == 8, `SHARK beat CHASER only {sharkWins}/8 times`)
+	print(`      ladder: higher tier won {crossWins}/{crossGames} cross-tier games, SHARK v CHASER {sharkWins}/8`)
+end)
+
+-- Profile stats aggregated over its ladder matches (side-aware).
+local function profileStat(id: string, field: string): number
+	local total = 0
+	for key, result in ladderResults do
+		local a, b = string.match(key, "^(%w+)|(%w+)|")
+		local values = (result :: any)[field] :: { number }
+		if a == id then
+			total += values[1]
+		end
+		if b == id then
+			total += values[2]
+		end
+	end
+	return total
+end
+
+test("bot ladder: RUSHER camps forward, WALL deep, BANKER banks its drives on purpose", function()
+	check(next(ladderResults) ~= nil, "ladder matches did not run")
+	-- avg |z| per profile over every ladder match it played.
+	local function avgAbsZ(id: string): number
+		local sum, n = 0, 0
+		for key, result in ladderResults do
+			local a, b = string.match(key, "^(%w+)|(%w+)|")
+			if a == id then
+				sum += result.absZ[1]
+				n += 1
+			end
+			if b == id then
+				sum += result.absZ[2]
+				n += 1
+			end
+		end
+		return sum / n
+	end
+	local rusherZ, wallZ = avgAbsZ("RUSHER"), avgAbsZ("WALL")
+	check(rusherZ < wallZ - 3, `RUSHER avg |z| {rusherZ} not well forward of WALL {wallZ}`)
+
+	local bankerDrives = profileStat("BANKER", "offensive")
+	local bankerBanks = profileStat("BANKER", "deliberateBanks")
+	local bankShare = bankerBanks / bankerDrives
+	check(bankShare >= 0.3, `BANKER banked only {bankerBanks}/{bankerDrives} offensive drives`)
+	for _, id in { "CHASER", "RUSHER", "WALL" } do
+		check(profileStat(id, "deliberateBanks") == 0, `{id} chose a bank shot`)
+	end
+	print(
+		`      avg |z| RUSHER {string.format("%.1f", rusherZ)} vs WALL {string.format("%.1f", wallZ)}; BANKER banked {bankerBanks}/{bankerDrives} drives`
+	)
+
+	-- BANKER serves off a side rail into the open lane.
+	local railServes = 0
+	for seed = 1, 6 do
+		local match = MatchRules.createMatch()
+		local bot = BotBrain.create(BotBrain.getProfile("BANKER"), seed * 7)
+		local parkX = if seed % 2 == 0 then 2.5 else -2.5
+		-- Opening goal for side 1 so the serve is on the bot's half.
+		match.sim.goalSide = 1
+		match.phase = "goalPause"
+		match.phaseTimer = DT
+		local served, firstRail = false, false
+		for _ = 1, math.ceil(3 / DT) do
+			local events = MatchRules.step(match, direct(parkX, 11), BotBrain.computeInput(bot, match.sim, match, 2, DT), DT)
+			for _, event in events do
+				if event.kind == "malletHit" and event.side == 2 then
+					served = true
+				elseif event.kind == "wallHit" and served then
+					firstRail = math.abs(math.abs(event.x) - FLAT_RAIL_X) < 0.05
+					break
+				end
+			end
+			if served and (firstRail or #events > 0 and not firstEvent(events, "malletHit")) then
+				break
+			end
+		end
+		check(served, `BANKER never served (seed {seed})`)
+		if firstRail then
+			railServes += 1
+		end
+	end
+	check(railServes >= 4, `BANKER banked only {railServes}/6 serves`)
+end)
+
+-- Fire one shot from the player's half at the side-2 goal (straight, or a
+-- 1-rail bank via BotBrain.bankWallZ) at a settled side-2 bot. Returns
+-- whether it scored and the speed of the bot's first touch (or -1).
+local function shotAtBot(profile: BotProfile, x0: number, z0: number, tx: number, rail: number, speed: number, seed: number): (boolean?, number)
+	local match = MatchRules.createMatch()
+	local bot = BotBrain.create(profile, seed)
+	local sim = match.sim
+	match.phase = "playing"
+	sim.puckHeld = false
+	for _ = 1, 90 do
+		TableSim.placePuck(sim, x0, z0)
+		MatchRules.step(match, direct(x0, z0 + 2.5), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+	end
+	TableSim.placePuck(sim, x0, z0)
+	local ax, az = tx, -HALF_L
+	if rail ~= 0 then
+		local zWall = BotBrain.bankWallZ(TableConfig, x0, z0, tx, -HALF_L, rail)
+		if zWall == nil then
+			return nil, -1
+		end
+		ax, az = rail * FLAT_RAIL_X, zWall
+	end
+	local len = distance(ax, az, x0, z0)
+	sim.puckVX, sim.puckVZ = (ax - x0) / len * speed, (az - z0) / len * speed
+	local touch = -1
+	for _ = 1, 300 do
+		local events = MatchRules.step(match, direct(x0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+		for _, event in events do
+			if event.kind == "malletHit" and event.side == 2 and touch < 0 then
+				touch = event.speed
+			elseif event.kind == "goal" then
+				return event.side == 1, touch
+			end
+		end
+	end
+	return false, touch
+end
+
+test("bank math: bankWallZ is exact against TableSim and rejects chamfer/behind banks", function()
+	for _, case in { { -2, 4, 1.2, 1 }, { 3, 2, -1.5, -1 }, { 0, 6, 0, 1 }, { 5, 1, -2, 1 } } do
+		local x0, z0, tx, rail = case[1], case[2], case[3], case[4]
+		local zWall = BotBrain.bankWallZ(TableConfig, x0, z0, tx, -HALF_L, rail)
+		check(zWall ~= nil, `no bank lane from ({x0}, {z0}) to {tx} off rail {rail}`)
+		local state = TableSim.createState()
+		state.mallets[1].x, state.mallets[1].z = 0, HALF_L - 1.05
+		state.mallets[2].active = false
+		TableSim.placePuck(state, x0, z0)
+		local wx = rail * FLAT_RAIL_X
+		local len = distance(wx, zWall :: number, x0, z0)
+		state.puckVX, state.puckVZ = (wx - x0) / len * 40, ((zWall :: number) - z0) / len * 40
+		local bounced = false
+		local crossX: number? = nil
+		for _ = 1, 400 do
+			local events = TableSim.step(state, nil, nil, DT)
+			local wall = firstEvent(events, "wallHit")
+			if wall and not bounced then
+				bounced = true
+				check(math.abs(wall.z - (zWall :: number)) < 0.4, `rail hit at z {wall.z}, predicted {zWall}`)
+			end
+			if state.puckZ <= -HALF_L then
+				crossX = state.puckX
+				break
+			end
+		end
+		check(bounced and crossX ~= nil, "bank never reached the goal line")
+		check(math.abs((crossX :: number) - tx) < 0.25, `bank arrived at x {crossX}, aimed {tx}`)
+	end
+	-- A bank that would land on the corner chamfer, or behind the puck, is refused.
+	check(BotBrain.bankWallZ(TableConfig, -6, -9, 2.5, -HALF_L, 1) == nil, "chamfer-clipping bank accepted")
+	check(BotBrain.bankWallZ(TableConfig, 0, 5, 2, 5, 1) == nil, "bank with no travel toward the target accepted")
+	check(BotBrain.bankWallZ(TableConfig, 7.5, 4, 0, -HALF_L, 1) == nil, "bank from beyond the rail plane accepted")
+end)
+
+test("bot defense: WALL saves straight center shots far more than CHASER; SHARK reads routine banks", function()
+	local function saveRate(id: string, banks: boolean): number
+		local saves, shots, seed = 0, 0, 100
+		for _, x0 in { -3, 0, 3 } do
+			for _, z0 in { 3, 6 } do
+				for _, tx in { -2, -1, 0, 1, 2 } do
+					for _, speed in (if banks then { 38, 46 } else { 34, 42, 50 }) do
+						for _, rail in (if banks then { -1, 1 } else { 0 }) do
+							seed += 1
+							local scored = shotAtBot(BotBrain.getProfile(id), x0, z0, tx, rail, speed, seed)
+							if scored ~= nil then
+								shots += 1
+								if not scored then
+									saves += 1
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		return saves / shots
+	end
+	local wallStraight, chaserStraight = saveRate("WALL", false), saveRate("CHASER", false)
+	check(wallStraight >= 0.9, `WALL saved only {wallStraight} of straight center shots`)
+	check(chaserStraight <= wallStraight - 0.15, `CHASER saved {chaserStraight} vs WALL {wallStraight}`)
+	local sharkBank, wallBank = saveRate("SHARK", true), saveRate("WALL", true)
+	check(sharkBank >= 0.95, `SHARK saved only {sharkBank} of routine 1-rail banks`)
+	check(wallBank <= sharkBank - 0.3, `straight-reading WALL saved {wallBank} of banks vs SHARK {sharkBank}`)
+	print(
+		string.format(
+			"      straight saves WALL %.0f%% CHASER %.0f%%; routine bank saves SHARK %.0f%% WALL %.0f%%",
+			wallStraight * 100,
+			chaserStraight * 100,
+			sharkBank * 100,
+			wallBank * 100
+		)
+	)
+end)
+
+test("SHARK trap: pulls back through a >= 48 shot, rebounding far softer than a still block", function()
+	local function stillBlock(x0: number, tx: number, speed: number): number
+		-- A mallet parked exactly on the shot line at SHARK's trap line.
+		local state = TableSim.createState()
+		local trapZ = -(HALF_L - BotBrain.getProfile("SHARK").trapDepth)
+		local k = (trapZ - 3) / (-HALF_L - 3)
+		local bx = x0 + (tx - x0) * k
+		for _ = 1, 60 do
+			TableSim.step(state, direct(x0, 12), direct(bx, trapZ), DT)
+		end
+		TableSim.placePuck(state, x0, 3)
+		local len = distance(tx, -HALF_L, x0, 3)
+		state.puckVX, state.puckVZ = (tx - x0) / len * speed, (-HALF_L - 3) / len * speed
+		for _ = 1, 200 do
+			local hit = firstEvent(TableSim.step(state, direct(x0, 12), direct(bx, trapZ), DT), "malletHit")
+			if hit then
+				return hit.speed
+			end
+		end
+		return -1
+	end
+	local shark = BotBrain.getProfile("SHARK")
+	for _, case in { { 0, 0.6, 48 }, { -2, 1.2, 54 }, { 2.5, -0.8, 60 } } do
+		local x0, tx, speed = case[1], case[2], case[3]
+		local scored, rebound = shotAtBot(shark, x0, 3, tx, 0, speed, 21)
+		local block = stillBlock(x0, tx, speed)
+		check(scored == false and rebound >= 0, `SHARK did not touch a {speed} shot`)
+		check(block > 25, `still block rebound {block} unexpectedly soft`)
+		check(rebound <= block * 0.5, `SHARK trap rebound {rebound} vs still block {block} at {speed}`)
+	end
+end)
+
+test("SHARK bait: holds a slow puck <= 0.2s, snaps, never stalls; anti-spam lane bias; adaptive serve", function()
+	local shark = BotBrain.getProfile("SHARK")
+	for i, pos in { { 2, -6 }, { -3, -4 }, { 0, -9 }, { 5, -3 } } do
+		local match = MatchRules.createMatch()
+		local bot = BotBrain.create(shark, 9 + i)
+		match.phase = "playing"
+		match.sim.puckHeld = false
+		TableSim.placePuck(match.sim, pos[1], pos[2])
+		local baitRun, maxBait, struck = 0, 0, false
+		local oppX = 0
+		for t = 1, math.ceil(0.8 / DT) do
+			local input = BotBrain.computeInput(bot, match.sim, match, 2, DT)
+			if bot.mode == "bait" then
+				baitRun += DT
+				maxBait = math.max(maxBait, baitRun)
+			else
+				baitRun = 0
+			end
+			oppX = math.clamp(oppX + (if i % 2 == 0 then 12 else -12) * DT, -5, 5)
+			local hit = firstEvent(MatchRules.step(match, direct(oppX, 11), input, DT), "malletHit")
+			if hit and hit.side == 2 then
+				struck = true
+				check(hit.speed >= 45, `snap left at only {hit.speed}`)
+				check(t * DT <= 0.6, `snap took {t * DT}s`)
+				break
+			end
+		end
+		check(maxBait > 0, `SHARK never baited the slow puck at ({pos[1]}, {pos[2]})`)
+		check(maxBait <= shark.baitTime + DT + 1e-9, `SHARK baited for {maxBait}s`)
+		check(struck, `SHARK never snapped the puck at ({pos[1]}, {pos[2]})`)
+		check(bot.baitCooldown >= shark.baitCooldown - 0.5, "bait cooldown not armed after the snap")
+	end
+
+	-- Mirror match: bait timer capped, cooldown respected between baits.
+	local mirror = ladderResults[ladderKey("SHARK", "SHARK", 1)]
+	check(mirror ~= nil, "SHARK mirror did not run")
+	for side = 1, 2 do
+		check(mirror.maxBait[side] <= shark.baitTime + DT + 1e-9, `mirror bait ran {mirror.maxBait[side]}s`)
+		check(mirror.minBaitGap[side] >= shark.baitCooldown, `baits {mirror.minBaitGap[side]}s apart`)
+		check(mirror.trapHits[side] > 0, "SHARK never trapped in its mirror match")
+	end
+
+	-- Anti-spam: three attacks down the +x lane shift its home toward +x;
+	-- one attack down the other lane resets it.
+	local match = MatchRules.createMatch()
+	local bot = BotBrain.create(shark, 4)
+	match.phase = "playing"
+	match.sim.puckHeld = false
+	local function attack(x: number)
+		TableSim.placePuck(match.sim, x, 3)
+		match.sim.puckVX, match.sim.puckVZ = 0, -30
+		for _ = 1, 30 do
+			MatchRules.step(match, direct(0, 11), BotBrain.computeInput(bot, match.sim, match, 2, DT), DT)
+		end
+	end
+	for _ = 1, 3 do
+		attack(2.5)
+	end
+	check(BotBrain.laneBias(bot) > 0, `no anti-spam bias after three +x attacks ({BotBrain.laneBias(bot)})`)
+	attack(-2.5)
+	check(BotBrain.laneBias(bot) == 0, "anti-spam bias stuck after a mixed attack")
+
+	-- Adaptive serve: it reads where the opponent parks and serves away.
+	for _, parkX in { 3, -3 } do
+		local serveMatch = MatchRules.createMatch()
+		local server = BotBrain.create(shark, 12)
+		serveMatch.sim.goalSide = 1
+		serveMatch.phase = "goalPause"
+		serveMatch.phaseTimer = DT
+		local sim = serveMatch.sim
+		local arrivedX: number? = nil
+		for _ = 1, math.ceil(3 / DT) do
+			MatchRules.step(serveMatch, direct(parkX, 11), BotBrain.computeInput(server, sim, serveMatch, 2, DT), DT)
+			if serveMatch.phase == "playing" and sim.puckZ > HALF_L - 3 then
+				arrivedX = sim.puckX
+				break
+			end
+		end
+		check(arrivedX ~= nil, `SHARK serve never reached the far end (parked {parkX})`)
+		check((arrivedX :: number) * parkX < 0, `SHARK served at x {arrivedX} into the parked side {parkX}`)
+	end
 end)
 
 ----------------------------------------------------------------------------
