@@ -6,18 +6,22 @@
    (`require("./TableConfig")`) so it runs identically in Roblox and Lune.
    - `TableConfig`: every size/tuning constant. `TableSim`: physics only (walls, 45° chamfers,
      goalposts, open goals + pockets, swept mallet impacts, hard-blocker pinch, rail grace). Mallets
-     track input at `maxMalletMoveSpeed` (100); only the one-frame rolling strike velocity fed into
+     track input at `maxMalletMoveSpeed` (76); only the one-frame rolling strike velocity fed into
      puck impacts is clamped to `maxMalletStrikeSpeed` (42), with one linear `malletRestitution`.
-     Residual mallet-puck overlap moves only the mallet (path backoff, then push-out).
+     Residual mallet-puck overlap moves only the mallet (path backoff, then push-out); a substep
+     where that pushback moved it sets `mallet.blocked`. Rail grace opens only off a flat side rail
+     with the puck heading forward for the striker, and never ghosts a puck coming back at them.
    - `MatchRules`: first-to-7 phases (`kickoff`/`playing`/`goalPause` 0.65s/`matchOver`), serves,
      score; `step(match, p1, p2, dt) -> (simEvents, matchEvents)`.
    - `BotBrain`: deterministic bot (seeded LCG). `BotProfile` is pure data; `ROSTER` = 5-bot ladder
      `1 CHASER`..`5 SHARK` (`getProfile`, `setProfile`, `bankWallZ` exact 1-rail math);
-     `computeInput(bot, sim, match, side, dt)` plays either side.
+     `computeInput(bot, sim, match, side, dt)` plays either side. Bot hands have inertia
+     (`accel`, braking on arrival) and SHARK misreads fast banks smoothly (`bankReadSoftSpeed`..`Max`).
 2. `src/client/` — view/input/camera/runner that read and drive the sim (`TableView`,
    `TableCamera`, `TableInput`, `LocalRunner` = player vs `BotBrain` via `MatchRules`,
    `TableAudio` = event-driven sounds, every `SOUND_SLOTS` id `""` (silent) until real ids are pasted,
-   `init.client.luau` = barebones right-margin HUD + `BOT:` cycle). Snap interpolation on `sim.teleportCount`.
+   `init.client.luau` = barebones right-margin HUD + `BOT:` cycle). Snap interpolation on `sim.teleportCount`;
+   PAD input and the runner re-anchor on the mallet while `blocked` (no deadzone behind a held puck).
 3. `src/server/` — future authority (match/table sim, DataStore, ELO). Placeholder for now.
 
 ## Coordinates (table-local XZ plane)

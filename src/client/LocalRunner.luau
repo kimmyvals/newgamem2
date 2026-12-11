@@ -8,7 +8,9 @@
 -- (serve reset / rematch) so nothing streaks across the table. Interpolation
 -- never draws an overlap: if the most recent substep had a mallet hit, or the
 -- interpolated puck would overlap an interpolated mallet, the exact post-substep
--- positions are drawn instead (alpha = 1).
+-- positions are drawn instead (alpha = 1). If the player's mallet was pushed
+-- back off the puck (`blocked`) entering a frame, the spread starts from the
+-- mallet itself rather than the stale target it could not reach.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -97,7 +99,12 @@ function LocalRunner.start(options: Options): Runner
 		if p1Input.mode == "direct" then
 			local x, z = TableSim.clampMalletTarget(state, 1, p1Input.targetX, p1Input.targetZ)
 			if x == x and z == z then
-				startX, startZ = prevTargetX, prevTargetZ
+				local mallet = state.mallets[1]
+				if mallet.blocked then
+					startX, startZ = mallet.x, mallet.z
+				else
+					startX, startZ = prevTargetX, prevTargetZ
+				end
 				endX, endZ = x, z
 				prevTargetX, prevTargetZ = x, z
 				spreadFrom = from

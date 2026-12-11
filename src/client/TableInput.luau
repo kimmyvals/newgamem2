@@ -7,7 +7,12 @@
 --           per-frame delta, so fast swipes can't drop distance). The drag is
 --           scaled by the live camera projection of the player's half of the
 --           table, so N px of drag moves the mallet N px on screen, exactly
---           like DIRECT, at any aspect ratio.
+--           like DIRECT, at any aspect ratio. Drag deltas accumulate between
+--           frames and are applied once per getInput: if the sim pushed the
+--           mallet back off a puck last substep (`blocked`), the target first
+--           re-anchors on the mallet, so pressing into a held or slow puck
+--           builds no invisible deadzone, pulling back responds at once, and
+--           the new frame's drag is still applied in full.
 
 local GuiService = game:GetService("GuiService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -50,11 +55,14 @@ function TableInput.new(tableCFrame: CFrame, config: Config?, sim: SimState): Ta
 
 	-- Persistent PAD target in table-local studs, always inside the player's bounds.
 	local padTargetX, padTargetZ = 0, 0
+	-- Drag accumulated (table studs) since the last getInput.
+	local pendingDeltaX, pendingDeltaZ = 0, 0
 	local seenTeleport = sim.teleportCount
 
 	local function syncPadToMallet()
 		local mallet = sim.mallets[PLAYER_SIDE]
 		padTargetX, padTargetZ = mallet.x, mallet.z
+		pendingDeltaX, pendingDeltaZ = 0, 0
 		seenTeleport = sim.teleportCount
 	end
 	syncPadToMallet()
@@ -111,12 +119,8 @@ function TableInput.new(tableCFrame: CFrame, config: Config?, sim: SimState): Ta
 		local pxPerStudX = math.abs(pRight.X - pLeft.X) / cfg.width
 		local pxPerStudZ = math.abs(pNear.Y - pMid.Y) / halfL
 		if pxPerStudX >= 1 and pxPerStudZ >= 1 then
-			padTargetX, padTargetZ = TableSim.clampMalletTarget(
-				sim,
-				PLAYER_SIDE,
-				padTargetX + deltaPx.X / pxPerStudX,
-				padTargetZ + deltaPx.Y / pxPerStudZ
-			)
+			pendingDeltaX += deltaPx.X / pxPerStudX
+			pendingDeltaZ += deltaPx.Y / pxPerStudZ
 		end
 	end
 
@@ -216,6 +220,19 @@ function TableInput.new(tableCFrame: CFrame, config: Config?, sim: SimState): Ta
 				end
 			end
 			if mode == "PAD" then
+				local mallet = sim.mallets[PLAYER_SIDE]
+				if mallet.blocked then
+					-- Pushed back off the puck: re-anchor so the press built no
+					-- hidden lead the finger would first have to pull back.
+					padTargetX, padTargetZ = mallet.x, mallet.z
+				end
+				padTargetX, padTargetZ = TableSim.clampMalletTarget(
+					sim,
+					PLAYER_SIDE,
+					padTargetX + pendingDeltaX,
+					padTargetZ + pendingDeltaZ
+				)
+				pendingDeltaX, pendingDeltaZ = 0, 0
 				return { mode = "direct", targetX = padTargetX, targetZ = padTargetZ }
 			end
 			if usesMouse() then
