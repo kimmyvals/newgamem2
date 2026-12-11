@@ -1,5 +1,5 @@
 --!strict
--- Client entry: Session 2 first-to-7 match vs one Medium bot (client-local).
+-- Client entry: first-to-7 match vs the BotBrain.ROSTER ladder (client-local).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -10,6 +10,7 @@ local MatchRules = require(ReplicatedStorage.Shared.Sim.MatchRules)
 local TableConfig = require(ReplicatedStorage.Shared.Sim.TableConfig)
 local TableSim = require(ReplicatedStorage.Shared.Sim.TableSim)
 local LocalRunner = require(script.LocalRunner)
+local TableAudio = require(script.TableAudio)
 local TableCamera = require(script.TableCamera)
 local TableInput = require(script.TableInput)
 local TableView = require(script.TableView)
@@ -37,10 +38,12 @@ local tableCFrame = CFrame.new(0, TableConfig.surfaceY, 0)
 
 TableView.applyLighting()
 local match = MatchRules.createMatch(TableConfig)
-local bot = BotBrain.create(BotBrain.DefaultProfile, os.time())
+local botIndex = 1
+local bot = BotBrain.create(BotBrain.ROSTER[botIndex], os.time())
 local view = TableView.new(tableCFrame, TableConfig)
 local camera = TableCamera.new(tableCFrame, TableConfig)
 local input = TableInput.new(tableCFrame, TableConfig, match.sim)
+local audio = TableAudio.new(match.sim.config)
 
 -- Minimal top-right dev HUD (right margin only, no cards)
 local MONO = Enum.Font.RobotoMono
@@ -122,12 +125,17 @@ local function modeText(): string
 	return "MODE: " .. input.getMode()
 end
 
+local function botText(): string
+	return "BOT: " .. BotBrain.ROSTER[botIndex].name
+end
+
 local modeButton = makeButton("ModeButton", modeText(), 1)
-local resetButton = makeButton("ResetButton", "RESET", 2)
+local botButton = makeButton("BotButton", botText(), 2)
+local resetButton = makeButton("ResetButton", "RESET", 3)
 
 local speedLabel = Instance.new("TextLabel")
 speedLabel.Name = "SpeedReadout"
-speedLabel.LayoutOrder = 3
+speedLabel.LayoutOrder = 4
 speedLabel.Size = UDim2.fromOffset(HUD_WIDTH, 22)
 speedLabel.BackgroundTransparency = 1
 speedLabel.Font = MONO
@@ -140,7 +148,7 @@ speedLabel.Parent = panel
 -- Shown only once the match is over, directly below SPD.
 local resultLabel = Instance.new("TextLabel")
 resultLabel.Name = "ResultReadout"
-resultLabel.LayoutOrder = 4
+resultLabel.LayoutOrder = 5
 resultLabel.Size = UDim2.fromOffset(HUD_WIDTH, 22)
 resultLabel.BackgroundTransparency = 1
 resultLabel.Font = MONO
@@ -151,7 +159,7 @@ resultLabel.Text = ""
 resultLabel.Visible = false
 resultLabel.Parent = panel
 
-local rematchButton = makeButton("RematchButton", "REMATCH", 5)
+local rematchButton = makeButton("RematchButton", "REMATCH", 6)
 rematchButton.Visible = false
 
 modeButton.Activated:Connect(function()
@@ -162,6 +170,14 @@ end)
 local function restartMatch()
 	MatchRules.resetMatch(match)
 end
+
+-- Cycle the opponent: 1 CHASER -> ... -> 5 SHARK -> 1 CHASER, fresh match.
+botButton.Activated:Connect(function()
+	botIndex = botIndex % #BotBrain.ROSTER + 1
+	BotBrain.setProfile(bot, BotBrain.ROSTER[botIndex])
+	botButton.Text = botText()
+	restartMatch()
+end)
 
 resetButton.Activated:Connect(restartMatch)
 rematchButton.Activated:Connect(restartMatch)
@@ -177,7 +193,12 @@ LocalRunner.start({
 	bot = bot,
 	view = view,
 	camera = camera,
-	onFrame = function(matchState: MatchRules.MatchState)
+	onFrame = function(
+		matchState: MatchRules.MatchState,
+		simEvents: { TableSim.SimEvent },
+		matchEvents: { MatchRules.MatchEvent }
+	)
+		audio.onEvents(simEvents, matchEvents)
 		local speed = math.floor(TableSim.puckSpeed(matchState.sim) + 0.5)
 		if speed ~= shownSpeed then
 			shownSpeed = speed
