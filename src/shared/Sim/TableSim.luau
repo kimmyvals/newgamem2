@@ -19,9 +19,15 @@
 	     overlap pushes only the mallet back; 50/50 separation
 	  3. resolveWallsAndChamfers + resolveGoalposts (+ goal detection)
 	  4. resolveWallPinch: a puck held by a wall never moves through a mallet;
-	     only the mallet is pushed back, the puck slides along the wall
+	     the mallet backs up along its own substep path, the puck only slides
+	     along the wall if the mallet is wedged
 	  5. final safety net, then a last mallet-only separation pass so no
 	     substep ends with the puck embedded in a mallet
+
+	Rail grace: a rail hit within railGraceSec of a mallet hit opens a short
+	window in which that same mallet's follow-through cannot re-trap the puck
+	(no impulse, no velocity clamp; the mallet is only pushed out of the way),
+	so hard bank shots escape instead of being sandwiched against the rail.
 ]]
 
 local TableConfig = require("./TableConfig")
@@ -53,8 +59,9 @@ export type MalletState = {
 	targetZ: number,
 	homeX: number,
 	homeZ: number,
-	-- Rolling strike velocity over config.velocityWindowSec, clamped to
-	-- config.maxMalletStrikeSpeed (impact impulse only; not movement)
+	-- Rolling strike velocity of the intended (pre-pushback) positions over
+	-- config.velocityWindowSec, clamped to config.maxMalletStrikeSpeed
+	-- (impact impulse only; not movement)
 	strikeVX: number,
 	strikeVZ: number,
 	minX: number,
@@ -83,6 +90,11 @@ export type SimState = {
 	goalSide: number?,
 	-- Incremented on every discontinuous reset so renderers can snap.
 	teleportCount: number,
+	-- Rail grace bookkeeping (see header).
+	lastHitSide: number?,
+	lastHitTime: number,
+	railGraceSide: number?,
+	railGraceUntil: number,
 	stallTimer: number,
 	serveCount: number,
 }
@@ -94,6 +106,9 @@ local SERVE_ANGLE = 0.15
 local SQRT2 = math.sqrt(2)
 local INV_SQRT2 = 1 / SQRT2
 local POCKET_SETTLE_DAMPING = 10
+-- A pinned puck already leaving the wall faster than this is never clamped.
+local PINCH_ESCAPE_SPEED = 8
+local RAIL_GRACE_CLEARANCE = 0.4
 
 local TableSim = {}
 
@@ -168,8 +183,6 @@ local function newMallet(cfg: Config, side: number, active: boolean): MalletStat
 		z = homeZ,
 		prevX = 0,
 		prevZ = homeZ,
-		prevMovedX = 0,
-		prevMovedZ = homeZ,
 		targetX = 0,
 		targetZ = homeZ,
 		homeX = 0,
@@ -193,7 +206,6 @@ local function resetMalletTo(state: SimState, m: MalletState, x: number, z: numb
 	x, z = clampMalletPosition(state.config, m, x, z)
 	m.x, m.z = x, z
 	m.prevX, m.prevZ = x, z
-	m.prevMovedX, m.prevMovedZ = x, z
 	m.targetX, m.targetZ = x, z
 	m.strikeVX, m.strikeVZ = 0, 0
 	m.histHead = 1
@@ -229,16 +241,14 @@ local function recordHistory(m: MalletState, t: number)
 	m.histCount = math.min(m.histCount + 1, HISTORY_CAPACITY)
 end
 
--- Strike velocity of the mallet's intended motion this substep, called right
--- after moveMalletToTarget and before any collision pushback. It is the faster
--- of:
---   1. the rolling-window velocity from the oldest intended-position sample
---      still inside velocityWindowSec (bridges ~60Hz touch gaps), and
---   2. the intended substep velocity (m - prevMoved) / h, so a flick from rest
---      hits with full speed on its very first substep.
--- A finger held still past a wall-pinned puck keeps m == prevMoved (the mallet
--- is pushed back and re-advances by the same step), so it adds no fake speed.
-local function updateStrikeVelocity(m: MalletState, now: number, h: number, cfg: Config)
+-- Strike velocity of the mallet's intended motion, called right after
+-- moveMalletToTarget and before any collision pushback: the rolling-window
+-- velocity from the oldest intended-position sample still inside
+-- velocityWindowSec (one full 60Hz frame, so a touch that updates every other
+-- 120Hz substep reads as its true steady speed). A finger held still past a
+-- wall-pinned puck re-advances to the same intended spot every substep, so it
+-- adds no fake speed.
+local function updateStrikeVelocity(m: MalletState, now: number, cfg: Config)
 	local best = m.histHead
 	local idx = m.histHead
 	for _ = 2, m.histCount do
@@ -257,12 +267,6 @@ local function updateStrikeVelocity(m: MalletState, now: number, h: number, cfg:
 	if age > 1e-9 then
 		vx = (m.x - m.histX[best]) / age
 		vz = (m.z - m.histZ[best]) / age
-	end
-
-	local sx = (m.x - m.prevMovedX) / h
-	local sz = (m.z - m.prevMovedZ) / h
-	if sx * sx + sz * sz > vx * vx + vz * vz then
-		vx, vz = sx, sz
 	end
 
 	local s2 = vx * vx + vz * vz
@@ -314,6 +318,8 @@ local function placePuck(state: SimState, x: number, z: number)
 	state.puckVX = 0
 	state.puckVZ = 0
 	state.goalSide = nil
+	state.lastHitSide = nil
+	state.railGraceSide = nil
 	state.stallTimer = 0
 	state.teleportCount += 1
 end
@@ -323,27 +329,34 @@ local function resetPuck(state: SimState)
 	placePuck(state, 0, if cfg.wallRallyMode then cfg.length * 0.15 else 0)
 end
 
--- Restitution blend: block (still/retreating mallet) -> drive (forward swing).
-local function malletRestitution(cfg: Config, vnMallet: number): number
-	if vnMallet <= cfg.blockApproachSpeed then
-		return cfg.malletBlockRestitution
-	end
-	local t = math.clamp((vnMallet - cfg.blockApproachSpeed) / cfg.driveRampSpeed, 0, 1)
-	t = t * t * (3 - 2 * t)
-	return cfg.malletBlockRestitution + (cfg.malletDriveRestitution - cfg.malletBlockRestitution) * t
+-- True while `m` may not re-trap a puck it just banked off a rail.
+local function inRailGrace(state: SimState, m: MalletState): boolean
+	return state.railGraceSide == m.side and state.time <= state.railGraceUntil
 end
 
--- Infinite-mass mallet impulse along unit normal (nx, nz) pointing mallet -> puck.
--- Returns true if the puck was approaching and got a new velocity.
-local function bounceOffMallet(state: SimState, m: MalletState, nx: number, nz: number, events: { SimEvent }): boolean
+-- Infinite-mass mallet impulse along unit normal (nx, nz) pointing mallet -> puck,
+-- one linear hard-plastic restitution for blocks, traps and drives alike. A
+-- `wedged` mallet (clamped, cannot give way) is at least a still block even if
+-- its intended motion reads as retreating. Returns true if the puck was
+-- approaching and got a new velocity.
+local function bounceOffMallet(
+	state: SimState,
+	m: MalletState,
+	nx: number,
+	nz: number,
+	events: { SimEvent },
+	wedged: boolean?
+): boolean
 	local cfg = state.config
 	local vnPuck = state.puckVX * nx + state.puckVZ * nz
 	local vnMallet = m.strikeVX * nx + m.strikeVZ * nz
+	if wedged then
+		vnMallet = math.max(vnMallet, 0)
+	end
 	if vnPuck >= vnMallet then
 		return false
 	end
-	local e = malletRestitution(cfg, vnMallet)
-	local vnOut = vnMallet + e * (vnMallet - vnPuck)
+	local vnOut = vnMallet + cfg.malletRestitution * (vnMallet - vnPuck)
 
 	local tx, tz = -nz, nx
 	local vtPuck = state.puckVX * tx + state.puckVZ * tz
@@ -355,6 +368,9 @@ local function bounceOffMallet(state: SimState, m: MalletState, nx: number, nz: 
 	clampSpeed(state)
 	local speed = math.sqrt(state.puckVX * state.puckVX + state.puckVZ * state.puckVZ)
 	pushEvent(events, "malletHit", m.side, speed, state.puckX, state.puckZ)
+	state.lastHitSide = m.side
+	state.lastHitTime = state.time
+	state.railGraceSide = nil
 	return true
 end
 
@@ -369,9 +385,68 @@ end
 -- resolveMalletPuck
 ----------------------------------------------------------------------------
 
+-- Back `m` up along its own substep segment prev -> current to where it first
+-- touches a puck at (x, z). The chamfered half is convex and prev is legal, so
+-- every point on the segment is legal. Returns false (no-op) if prev itself
+-- overlaps the puck.
+local function backOffAlongPath(state: SimState, m: MalletState, x: number, z: number): boolean
+	local contact = state.config.puckRadius + state.config.malletRadius
+	local fx, fz = m.prevX - x, m.prevZ - z
+	local c = fx * fx + fz * fz - contact * contact
+	if c < 0 then
+		return false
+	end
+	local dx, dz = m.x - m.prevX, m.z - m.prevZ
+	local a = dx * dx + dz * dz
+	local b = 2 * (fx * dx + fz * dz)
+	local disc = b * b - 4 * a * c
+	if a > 1e-12 and disc >= 0 then
+		local t = math.clamp((-b - math.sqrt(disc)) / (2 * a), 0, 1)
+		m.x, m.z = m.prevX + dx * t, m.prevZ + dz * t
+	end
+	return true
+end
+
+-- Move only `m` clear of the puck, cheapest legal exit first: back up along
+-- its own path (a 100 stud/s lunge stops at contact), else straight out along
+-- the separation normal, else along (fallbackNX, fallbackNZ) (a wall normal),
+-- keeping whichever clamped candidate clears best. Returns true once clear.
+local function yieldMallet(state: SimState, m: MalletState, fallbackNX: number, fallbackNZ: number): boolean
+	local cfg = state.config
+	local contact = cfg.puckRadius + cfg.malletRadius
+	local px, pz = state.puckX, state.puckZ
+	backOffAlongPath(state, m, px, pz)
+	if not overlapsMallet(state, m, CONTACT_EPS) then
+		return true
+	end
+	local nx, nz = normalize(m.x - px, m.z - pz, fallbackNX, fallbackNZ)
+	local ax, az = clampMalletPosition(cfg, m, px + nx * contact, pz + nz * contact)
+	local bx, bz = clampMalletPosition(cfg, m, px + fallbackNX * contact, pz + fallbackNZ * contact)
+	if (bx - px) ^ 2 + (bz - pz) ^ 2 > (ax - px) ^ 2 + (az - pz) ^ 2 then
+		ax, az = bx, bz
+	end
+	m.x, m.z = ax, az
+	return not overlapsMallet(state, m, CONTACT_EPS)
+end
+
+-- True if `m` can get clear of a puck at (x, z) without moving the puck:
+-- pushed straight out within its half, or backed up along its own path.
+local function malletCanYield(state: SimState, m: MalletState, x: number, z: number): boolean
+	local cfg = state.config
+	local contact = cfg.puckRadius + cfg.malletRadius
+	if (m.prevX - x) ^ 2 + (m.prevZ - z) ^ 2 >= contact * contact then
+		return true
+	end
+	local nx, nz = normalize(m.x - x, m.z - z, 0, -forwardZ(m.side))
+	local cx, cz = clampMalletPosition(cfg, m, x + nx * contact, z + nz * contact)
+	return (cx - x) ^ 2 + (cz - z) ^ 2 >= (contact - CONTACT_EPS) ^ 2
+end
+
 -- Swept circle-vs-circle time of impact between the moving puck and each
 -- moving mallet within one substep (resolved sequentially), then advance the
--- puck for the remainder. Returns per-side contact flags.
+-- puck for the remainder. Returns per-side contact flags. A mallet in rail
+-- grace that can yield is skipped (separateFromMallets only pushes it out of
+-- the way); a wedged one (cannot clear the puck's end position) still blocks.
 local function sweepPuck(state: SimState, h: number, events: { SimEvent }, contacted: { boolean })
 	local cfg = state.config
 	local contact = cfg.puckRadius + cfg.malletRadius
@@ -379,8 +454,10 @@ local function sweepPuck(state: SimState, h: number, events: { SimEvent }, conta
 	local px, pz = state.puckX, state.puckZ
 
 	for i, m in state.mallets do
-		if m.active then
-			local frac = 1 - t0
+		local frac = 1 - t0
+		local wedged = m.active
+			and not malletCanYield(state, m, px + state.puckVX * h * frac, pz + state.puckVZ * h * frac)
+		if m.active and (wedged or not inRailGrace(state, m)) then
 			local mx0 = m.prevX + (m.x - m.prevX) * t0
 			local mz0 = m.prevZ + (m.z - m.prevZ) * t0
 			local dmx = m.x - mx0
@@ -418,7 +495,7 @@ local function sweepPuck(state: SimState, h: number, events: { SimEvent }, conta
 				pz = mcz + nz * contact
 				state.puckX = px
 				state.puckZ = pz
-				bounceOffMallet(state, m, nx, nz, events)
+				bounceOffMallet(state, m, nx, nz, events, wedged)
 				contacted[i] = true
 				t0 += frac * hitT
 			end
@@ -492,23 +569,23 @@ local function separateLaterally(state: SimState): boolean
 end
 
 -- Residual overlap between a free puck and a mallet (the mallet kept moving
--- after the impact, e.g. a 110 stud/s follow-through). The puck is never
--- shoved: only the mallet is pushed back behind
--- puckPos - normal * (puckRadius + malletRadius), clamped to its half/walls.
--- Only if the mallet cannot retreat any further (clamped against its own
--- boundary) is the puck projected out instead. Returns true if the puck moved.
+-- after the impact, e.g. a 100 stud/s follow-through). The puck is never
+-- shoved: only the mallet gives way (yieldMallet). Only if the mallet is
+-- wedged does it act as a still block and the puck is projected out, even in
+-- rail grace. Returns true if the puck moved.
 local function separateMalletFromPuck(state: SimState, m: MalletState, events: { SimEvent }): boolean
 	local cfg = state.config
 	local contact = cfg.puckRadius + cfg.malletRadius
 	local nx, nz = normalize(state.puckX - m.x, state.puckZ - m.z, 0, forwardZ(m.side))
-	-- No-op unless the puck is genuinely approaching the mallet's face.
-	bounceOffMallet(state, m, nx, nz, events)
-
-	m.x, m.z = clampMalletPosition(cfg, m, state.puckX - nx * contact, state.puckZ - nz * contact)
-	if not overlapsMallet(state, m, CONTACT_EPS) then
+	if not inRailGrace(state, m) then
+		-- No-op unless the puck is genuinely approaching the mallet's face.
+		bounceOffMallet(state, m, nx, nz, events)
+	end
+	if yieldMallet(state, m, -nx, -nz) then
 		return false
 	end
 	nx, nz = normalize(state.puckX - m.x, state.puckZ - m.z, nx, nz)
+	bounceOffMallet(state, m, nx, nz, events, true)
 	state.puckX = m.x + nx * contact
 	state.puckZ = m.z + nz * contact
 	return true
@@ -540,6 +617,20 @@ end
 -- resolveWallsAndChamfers / resolveGoalposts
 ----------------------------------------------------------------------------
 
+-- Emit a "wallHit" (main pass only) and open rail grace for the mallet that
+-- struck the puck within the last railGraceSec.
+local function noteWallHit(state: SimState, events: { SimEvent }?, speed: number)
+	if not events then
+		return
+	end
+	pushEvent(events, "wallHit", nil, speed, state.puckX, state.puckZ)
+	local cfg = state.config
+	if state.lastHitSide ~= nil and state.time - state.lastHitTime <= cfg.railGraceSec then
+		state.railGraceSide = state.lastHitSide
+		state.railGraceUntil = state.time + cfg.railGraceSec
+	end
+end
+
 -- Side walls, end walls (open goal slot unless wallRallyMode), goal mouth
 -- corridor + pocket, then the 45° chamfers. Positions are projected, never
 -- reflected, so nothing pops.
@@ -557,9 +648,7 @@ local function resolveWallsAndChamfers(state: SimState, events: { SimEvent }?)
 		local sx = signOf(state.puckX)
 		state.puckX = sx * maxX
 		if state.puckVX * sx > 0 then
-			if events then
-				pushEvent(events, "wallHit", nil, math.abs(state.puckVX), state.puckX, state.puckZ)
-			end
+			noteWallHit(state, events, math.abs(state.puckVX))
 			state.puckVX = -state.puckVX * e
 		end
 	end
@@ -572,9 +661,7 @@ local function resolveWallsAndChamfers(state: SimState, events: { SimEvent }?)
 		if not goalsOpen(cfg) or math.abs(state.puckX) >= gw2 then
 			state.puckZ = sz * maxZ
 			if state.puckVZ * sz > 0 then
-				if events then
-					pushEvent(events, "wallHit", nil, math.abs(state.puckVZ), state.puckX, state.puckZ)
-				end
+				noteWallHit(state, events, math.abs(state.puckVZ))
 				state.puckVZ = -state.puckVZ * e
 			end
 		elseif absZ > halfL then
@@ -607,9 +694,7 @@ local function resolveWallsAndChamfers(state: SimState, events: { SimEvent }?)
 		local nx, nz = -sx * INV_SQRT2, -sz * INV_SQRT2
 		local vn = state.puckVX * nx + state.puckVZ * nz
 		if vn < 0 then
-			if events then
-				pushEvent(events, "wallHit", nil, -vn, state.puckX, state.puckZ)
-			end
+			noteWallHit(state, events, -vn)
 			state.puckVX -= (1 + e) * vn * nx
 			state.puckVZ -= (1 + e) * vn * nz
 		end
@@ -638,9 +723,7 @@ local function resolveGoalposts(state: SimState, events: { SimEvent }?)
 	local vn = state.puckVX * nx + state.puckVZ * nz
 	if vn < 0 then
 		local e = cfg.wallRestitution
-		if events then
-			pushEvent(events, "wallHit", nil, -vn, state.puckX, state.puckZ)
-		end
+		noteWallHit(state, events, -vn)
 		state.puckVX -= (1 + e) * vn * nx
 		state.puckVZ -= (1 + e) * vn * nz
 	end
@@ -706,20 +789,17 @@ end
 ----------------------------------------------------------------------------
 
 -- Hard-blocker pinch: the puck touches a wall/chamfer/post AND overlaps a
--- mallet. The wall wins: push only the mallet back out along the separation
--- normal (clamped to its half) and give the puck a tangential slide. If the
--- mallet cannot retreat (its own boundary), the puck slides the full clearance
--- along the wall. The puck is never moved through or behind the mallet.
+-- mallet. The wall wins and the mallet gives way (yieldMallet, falling back
+-- to the wall normal); only a corner-wedged mallet makes the puck slide, by
+-- the minimum tangential distance that clears it, away from the mallet. A
+-- slow pinned puck gets a bounded tangential slide; a puck already leaving
+-- the wall fast, or in rail grace for this mallet, keeps its velocity.
 local function resolveWallPinch(state: SimState, m: MalletState, events: { SimEvent })
 	local cfg = state.config
 	if not overlapsMallet(state, m, 0) then
 		return
 	end
-	local contact = cfg.puckRadius + cfg.malletRadius
-	local dx = state.puckX - m.x
-	local dz = state.puckZ - m.z
 	local rawNX, rawNZ = wallContactNormal(cfg, state.puckX, state.puckZ)
-
 	if rawNX == 0 and rawNZ == 0 then
 		-- Free overlap (no wall behind the puck): the mallet retreats.
 		if separateMalletFromPuck(state, m, events) then
@@ -729,39 +809,55 @@ local function resolveWallPinch(state: SimState, m: MalletState, events: { SimEv
 		return
 	end
 
+	local contact = cfg.puckRadius + cfg.malletRadius
 	local wnx, wnz = normalize(rawNX, rawNZ, 0, -forwardZ(m.side))
+	local px, pz = state.puckX, state.puckZ
+	yieldMallet(state, m, wnx, wnz)
 
-	-- 1) Push only the mallet out (direction puck -> mallet).
-	local mnx, mnz = normalize(-dx, -dz, wnx, wnz)
-	m.x, m.z = clampMalletPosition(cfg, m, state.puckX + mnx * contact, state.puckZ + mnz * contact)
-
-	-- 2) Puck keeps a bounded tangential velocity along the wall, away from the mallet.
+	-- Tangent along the wall, pointing away from the mallet.
 	local tx, tz = -wnz, wnx
-	local along = (state.puckX - m.x) * tx + (state.puckZ - m.z) * tz
-	if along < 0 then
+	if (px - m.x) * tx + (pz - m.z) * tz < 0 then
 		tx, tz = -tx, -tz
 	end
-	local tangential = math.abs(state.puckVX * tx + state.puckVZ * tz)
-	local slide = math.clamp(tangential, cfg.pinchMinSpeed, cfg.pinchMaxSpeed)
-	local away = math.clamp(state.puckVX * wnx + state.puckVZ * wnz, 0, cfg.pinchMaxSpeed)
-	state.puckVX = tx * slide + wnx * away
-	state.puckVZ = tz * slide + wnz * away
+	local away = state.puckVX * wnx + state.puckVZ * wnz
+	if away <= PINCH_ESCAPE_SPEED and not inRailGrace(state, m) then
+		local slide = math.clamp(math.abs(state.puckVX * tx + state.puckVZ * tz), cfg.pinchMinSpeed, cfg.pinchMaxSpeed)
+		local out = math.clamp(away, 0, cfg.pinchMaxSpeed)
+		state.puckVX = tx * slide + wnx * out
+		state.puckVZ = tz * slide + wnz * out
+	end
 
-	-- 3) Mallet was clamped (its own boundary) and still overlaps: slide the
-	-- puck the full tangential clearance along the wall (then clamp it to the
-	-- table) so it never stays embedded in the mallet across substeps. The
-	-- slide always points away from the mallet, so it never crosses it.
-	local qx = state.puckX - m.x
-	local qz = state.puckZ - m.z
+	-- Corner-wedged mallet: minimum tangential puck slide to zero overlap.
+	local qx, qz = px - m.x, pz - m.z
 	local q2 = qx * qx + qz * qz
 	if q2 < contact * contact then
 		local proj = qx * tx + qz * tz
-		local s = -proj + math.sqrt(math.max(proj * proj - (q2 - contact * contact), 0))
-		s = math.max(s, 0)
-		state.puckX += tx * s
-		state.puckZ += tz * s
+		local slideDist = math.max(-proj + math.sqrt(math.max(proj * proj - (q2 - contact * contact), 0)), 0)
+		state.puckX += tx * slideDist
+		state.puckZ += tz * slideDist
 		resolveWallsAndChamfers(state, nil)
 		resolveGoalposts(state, nil)
+	end
+end
+
+-- Rail grace ends when it times out, or once the puck has escaped: moving
+-- away from the mallet and clear of it by RAIL_GRACE_CLEARANCE.
+local function updateRailGrace(state: SimState)
+	local side = state.railGraceSide
+	if side == nil then
+		return
+	end
+	if state.time > state.railGraceUntil then
+		state.railGraceSide = nil
+		return
+	end
+	local m = state.mallets[side]
+	local cfg = state.config
+	local clear = cfg.puckRadius + cfg.malletRadius + RAIL_GRACE_CLEARANCE
+	local dx, dz = state.puckX - m.x, state.puckZ - m.z
+	local separating = dx * (state.puckVX - m.strikeVX) + dz * (state.puckVZ - m.strikeVZ) > 0
+	if separating and dx * dx + dz * dz >= clear * clear then
+		state.railGraceSide = nil
 	end
 end
 
@@ -841,8 +937,7 @@ local function substep(state: SimState, h: number, events: { SimEvent })
 			-- Intended position, before any collision pushback: this is what
 			-- the player's hand is doing, so it feeds the strike velocity.
 			recordHistory(m, state.time)
-			updateStrikeVelocity(m, state.time, h, cfg)
-			m.prevMovedX, m.prevMovedZ = m.x, m.z
+			updateStrikeVelocity(m, state.time, cfg)
 		end
 	end
 
@@ -869,6 +964,7 @@ local function substep(state: SimState, h: number, events: { SimEvent })
 		state.puckVX *= damp
 		state.puckVZ *= damp
 
+		updateRailGrace(state)
 		resolveMalletPuck(state, h, events)
 		resolveWallsAndChamfers(state, events)
 		resolveGoalposts(state, events)
@@ -913,6 +1009,10 @@ function TableSim.createState(config: Config?): SimState
 		puckHeld = false,
 		goalSide = nil,
 		teleportCount = 0,
+		lastHitSide = nil,
+		lastHitTime = 0,
+		railGraceSide = nil,
+		railGraceUntil = 0,
 		stallTimer = 0,
 		serveCount = 0,
 	}

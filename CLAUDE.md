@@ -5,9 +5,10 @@
    `RunService`, `Vector3`, `CFrame`) and no `math.random`. Sibling string requires only
    (`require("./TableConfig")`) so it runs identically in Roblox and Lune.
    - `TableConfig`: every size/tuning constant. `TableSim`: physics only (walls, 45° chamfers,
-     goalposts, open goals + pockets, swept mallet impacts, hard-blocker pinch). Mallets track
-     input at `maxMalletMoveSpeed` (110); only the rolling strike velocity fed into puck impacts
-     is clamped to `maxMalletStrikeSpeed` (54). Residual mallet-puck overlap pushes only the mallet.
+     goalposts, open goals + pockets, swept mallet impacts, hard-blocker pinch, rail grace). Mallets
+     track input at `maxMalletMoveSpeed` (100); only the one-frame rolling strike velocity fed into
+     puck impacts is clamped to `maxMalletStrikeSpeed` (42), with one linear `malletRestitution`.
+     Residual mallet-puck overlap moves only the mallet (path backoff, then push-out).
    - `MatchRules`: first-to-7 phases (`kickoff`/`playing`/`goalPause` 0.65s/`matchOver`), serves,
      score; `step(match, p1, p2, dt) -> (simEvents, matchEvents)`.
    - `BotBrain`: deterministic bot (seeded LCG). `BotProfile` is pure data (future ELO tiers);
