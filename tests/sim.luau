@@ -175,7 +175,7 @@ test("config: compact arcade proportions, decoupled mallet speeds, single hard-p
 	check(cfg.puckRadius == 0.78 and cfg.malletRadius == 1.05, "puck/mallet radii changed")
 	check(cfg.goalWidth == 6.2 and cfg.cornerChamfer == 2.0, "goal width / chamfer changed")
 	check(cfg.maxPuckSpeed == 66, `maxPuckSpeed should be 66 ({cfg.maxPuckSpeed})`)
-	check(cfg.maxMalletMoveSpeed == 100, `maxMalletMoveSpeed should be 100 ({cfg.maxMalletMoveSpeed})`)
+	check(cfg.maxMalletMoveSpeed == 76, `maxMalletMoveSpeed should be 76 ({cfg.maxMalletMoveSpeed})`)
 	check(cfg.maxMalletStrikeSpeed == 42, `maxMalletStrikeSpeed should be 42 ({cfg.maxMalletStrikeSpeed})`)
 	check(cfg.malletRestitution == 0.64, `malletRestitution should be 0.64 ({cfg.malletRestitution})`)
 	check(cfg.velocityWindowSec == 0.020 and cfg.railGraceSec == 0.045, "strike window / rail grace changed")
@@ -191,7 +191,7 @@ test("config: compact arcade proportions, decoupled mallet speeds, single hard-p
 	)
 end)
 
-test("mallet tracking: reaches a far target at ~100 studs/s while strike speed stays clamped", function()
+test("mallet tracking: reaches a far target at ~76 studs/s while strike speed stays clamped", function()
 	local state = TableSim.createState()
 	local m = state.mallets[1]
 	local startX = m.x
@@ -203,8 +203,8 @@ test("mallet tracking: reaches a far target at ~100 studs/s while strike speed s
 		peakStrike = math.max(peakStrike, math.sqrt(m.strikeVX ^ 2 + m.strikeVZ ^ 2))
 	end
 	local speed = (6 - startX) / (steps * DT)
-	check(steps <= 8, `mallet lagged: {steps} substeps for 6 studs`)
-	check(speed > 85, `mallet tracked at only {speed} studs/s`)
+	check(steps <= 10, `mallet lagged: {steps} substeps for 6 studs`)
+	check(speed > 70, `mallet tracked at only {speed} studs/s`)
 	check(peakStrike <= TableConfig.maxMalletStrikeSpeed + 1e-6, `strike velocity unclamped ({peakStrike})`)
 	check(peakStrike > TableConfig.maxMalletStrikeSpeed - 1e-3, `strike velocity never built up ({peakStrike})`)
 end)
@@ -382,7 +382,7 @@ test("speed curve: diagonal swipe imparts tangential cut velocity", function()
 	check(s2.puckVX > 1, `cut swipe imparted no tangential velocity ({s2.puckVX})`)
 end)
 
-test("non-bulldozing: 100 studs/s swipes through a stationary puck launch it at <= 66", function()
+test("non-bulldozing: full-speed (76) swipes through a stationary puck launch it at <= 66", function()
 	local cfg = TableConfig
 	for _, offsetX in { 0, 0.9, -1.4 } do
 		local state = TableSim.createState()
@@ -397,7 +397,7 @@ test("non-bulldozing: 100 studs/s swipes through a stationary puck launch it at 
 		local maxMalletSpeed = 0
 		local maxPuckSpeed = 0
 		for i = 1, 60 do
-			tz -= 100 * DT
+			tz -= cfg.maxMalletMoveSpeed * DT
 			local px, pz = m.x, m.z
 			local events = TableSim.step(state, direct(tx, tz), P2_HOME, DT)
 			local label = `offset {offsetX} step {i}`
@@ -423,7 +423,10 @@ test("non-bulldozing: 100 studs/s swipes through a stationary puck launch it at 
 			end
 		end
 		check(hit, `offset {offsetX}: swipe never hit the puck`)
-		check(maxMalletSpeed > 99, `offset {offsetX}: mallet not actually swiping at ~100 ({maxMalletSpeed})`)
+		check(
+			maxMalletSpeed > cfg.maxMalletMoveSpeed - 1,
+			`offset {offsetX}: mallet not actually swiping at full speed ({maxMalletSpeed})`
+		)
 		check(state.puckVZ < 0, `offset {offsetX}: puck not driven forward`)
 		if offsetX == 0 then
 			check(
@@ -434,7 +437,7 @@ test("non-bulldozing: 100 studs/s swipes through a stationary puck launch it at 
 	end
 end)
 
-test("non-bulldozing: 100 studs/s drive into a puck on the end wall never crosses or crushes it", function()
+test("non-bulldozing: a full-speed drive into a puck on the end wall never crosses or crushes it", function()
 	local cfg = TableConfig
 	local state = TableSim.createState()
 	local m = state.mallets[2]
@@ -698,7 +701,265 @@ test("rail bank shot: a sharp close-range shot into the rail escapes the follow-
 	end
 end)
 
-test("mallet-driven pinch: 100 studs/s lunges into wall/corner-pinned pucks never jump or embed the puck", function()
+test("rail grace: a deflection rebounding off the rail toward the striker's own goal meets a solid paddle", function()
+	-- An incoming shot clips a held paddle beside the +X rail; the rail sends
+	-- it straight back into the paddle while it still heads for the paddle's
+	-- own goal. Rail grace must not open (the puck is not heading toward the
+	-- opponent), so the paddle blocks: it is never shoved off its held spot,
+	-- and the puck leaves toward the opponent.
+	local cfg = TableConfig
+	-- (Paddles at least a puck's width off the rail: closer, the puck cannot
+	-- pass and the hard-blocker pinch rightly moves the paddle instead.)
+	local cases = { { 5.4, 6, 30 }, { 5.4, 6, 45 }, { 5.4, 9, 30 }, { 5.4, 9, 45 } }
+	for _, case in cases do
+		local mx, mz, speed = case[1], case[2], case[3]
+		local label = `deflection mallet ({mx}, {mz}) speed {speed}`
+		local state = TableSim.createState()
+		local m = state.mallets[1]
+		for _ = 1, 60 do
+			TableSim.step(state, direct(mx, mz), P2_HOME, DT)
+		end
+		local a = math.rad(40)
+		TableSim.placePuck(state, mx - 0.3, mz - CONTACT - 1.5)
+		state.puckVX, state.puckVZ = math.sin(a) * speed, math.cos(a) * speed
+		local hits, walls, maxShove = 0, 0, 0
+		for i = 1, 90 do
+			local events = TableSim.step(state, direct(mx, mz), P2_HOME, DT)
+			for _, event in events do
+				if event.kind == "malletHit" then
+					hits += 1
+				elseif event.kind == "wallHit" then
+					walls += 1
+				end
+			end
+			assertInvariants(state, `{label} step {i}`)
+			assertNoOverlap(state, `{label} step {i}`)
+			check(
+				not (state.railGraceSide == 1 and state.puckVZ > 0),
+				`{label} step {i}: rail grace open while the puck heads for the striker's own goal`
+			)
+			maxShove = math.max(maxShove, distance(m.x, m.z, mx, mz))
+		end
+		check(hits >= 2 and walls >= 1, `{label}: expected paddle -> rail -> paddle (hits {hits}, walls {walls})`)
+		check(maxShove < 0.05, `{label}: the rebound shoved the held paddle {maxShove} studs (ghosted through it)`)
+		check(state.puckVZ < 0, `{label}: puck still heading for the striker's goal (vz {state.puckVZ})`)
+		check(state.goalSide == nil, `{label}: conceded`)
+	end
+	-- End walls, chamfers and goalposts never open rail grace.
+	for _, case in { { 5.4, 11.5, 1, 1 }, { 4.5, 10.5, 0.2, 0.98 } } do
+		local state = TableSim.createState()
+		local m = state.mallets[1]
+		local dx, dz = case[3], case[4]
+		local len = math.sqrt(dx * dx + dz * dz)
+		dx, dz = dx / len, dz / len
+		local px, pz = case[1], case[2]
+		local tx, tz = px - dx * (CONTACT + 1.2), pz - dz * (CONTACT + 1.2)
+		for _ = 1, 40 do
+			TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+		end
+		state.puckX, state.puckZ = px, pz
+		local struck, mx0, mz0 = false, 0, 0
+		local shove = 0
+		local flatX = HALF_W - cfg.puckRadius
+		-- Flat side rail: where the rail plane is still inside the chamfer limit.
+		local flatZ = HALF_W + HALF_L - cfg.cornerChamfer - cfg.puckRadius * math.sqrt(2) - flatX
+		for i = 1, 30 do
+			tx += dx * 40 * DT
+			tz += dz * 40 * DT
+			local graceBefore = state.railGraceSide
+			local events = TableSim.step(state, direct(tx, tz), P2_HOME, DT)
+			if not struck and firstEvent(events, "malletHit") then
+				struck, mx0, mz0 = true, m.x, m.z
+			end
+			if graceBefore == nil and state.railGraceSide ~= nil then
+				-- Only a flat side-rail hit with the puck heading at the
+				-- opponent may open it.
+				local wall = firstEvent(events, "wallHit")
+				local flatRail = wall ~= nil and math.abs(math.abs(wall.x) - flatX) < 0.05 and math.abs(wall.z) < flatZ
+				check(flatRail and state.puckVZ < -4, `boundary ({px}, {pz}) step {i}: rail grace opened off a non-rail bounce`)
+			end
+			assertNoOverlap(state, `boundary ({px}, {pz}) step {i}`)
+			if struck then
+				-- The follow-through drives toward the corner/end wall: the
+				-- rebound may stop it, but never shove it back along its path.
+				shove = math.max(shove, (mx0 - m.x) * dx + (mz0 - m.z) * dz)
+			end
+		end
+		check(struck, `boundary ({px}, {pz}): swing never hit the puck`)
+		check(shove < 0.05, `boundary ({px}, {pz}): rebound shoved the paddle back {shove} studs`)
+	end
+end)
+
+test("blocked: set only while the puck pushes a mallet back; free motion leaves it clear", function()
+	-- Held kickoff puck: pressing into it blocks every substep.
+	local match = MatchRules.createMatch()
+	local m = match.sim.mallets[1]
+	local blockedTicks = 0
+	for _ = 1, 80 do
+		MatchRules.step(match, direct(0, 0.5), P2_HOME, DT)
+		if m.blocked then
+			blockedTicks += 1
+		end
+	end
+	check(match.phase == "kickoff", "kickoff ended early")
+	check(m.blocked, "pressing into the held kickoff puck did not set blocked")
+	check(math.abs(m.z - CONTACT) < 1e-3, `mallet not held at contact by the kickoff puck (z {m.z})`)
+	check(blockedTicks > 20, `blocked only {blockedTicks} ticks while pressing the held puck`)
+
+	-- Wall-pinned puck with the target past it.
+	local state = TableSim.createState()
+	local wallX = HALF_W - TableConfig.puckRadius
+	local pinned = state.mallets[1]
+	for _ = 1, 40 do
+		TableSim.step(state, direct(4.5, 8), P2_HOME, DT)
+	end
+	for _ = 1, 30 do
+		state.puckX, state.puckZ, state.puckVX, state.puckVZ = wallX, 8, 0, 0
+		TableSim.step(state, direct(TableConfig.width, 8), P2_HOME, DT)
+	end
+	check(pinned.blocked, "pressing past a wall-pinned puck did not set blocked")
+
+	-- Free space: long fast moves well clear of the puck never set it.
+	local free = TableSim.createState()
+	TableSim.placePuck(free, 0, -6)
+	local fm = free.mallets[1]
+	for i = 1, 240 do
+		local tx = if (i // 30) % 2 == 0 then -5 else 5
+		local tz = if (i // 45) % 2 == 0 then 4 else 12
+		TableSim.step(free, direct(tx, tz), P2_HOME, DT)
+		check(not fm.blocked, `free-space move flagged blocked at step {i}`)
+	end
+	-- Serve/rematch resets clear it.
+	MatchRules.resetMatch(match)
+	check(not m.blocked, "resetMallets kept a stale blocked flag")
+end)
+
+-- Mirrors TableInput (PAD) + LocalRunner for one 60Hz frame of two 120Hz
+-- substeps: a drag of (dragX, dragZ) table studs accumulates as a pending
+-- delta, re-anchors on the mallet if the sim pushed it back (`blocked`), and
+-- the frame's target spread starts from the mallet rather than a stale target
+-- it could not reach. `legacy` replays the pre-fix logic (the drag moved the
+-- persistent target immediately; the spread always started at the old target).
+type PadDriver = { padX: number, padZ: number, prevX: number, prevZ: number, legacy: boolean }
+
+local function newPadDriver(state: SimState, legacy: boolean): PadDriver
+	local m = state.mallets[1]
+	return { padX = m.x, padZ = m.z, prevX = m.x, prevZ = m.z, legacy = legacy }
+end
+
+local function padFrame(match: MatchRules.MatchState, drv: PadDriver, dragX: number, dragZ: number): { SimEvent }
+	local state = match.sim
+	local m = state.mallets[1]
+	local startX, startZ = drv.prevX, drv.prevZ
+	if not drv.legacy and m.blocked then
+		drv.padX, drv.padZ = m.x, m.z
+		startX, startZ = m.x, m.z
+	end
+	drv.padX, drv.padZ = TableSim.clampMalletTarget(state, 1, drv.padX + dragX, drv.padZ + dragZ)
+	drv.prevX, drv.prevZ = drv.padX, drv.padZ
+	local events: { SimEvent } = {}
+	for i = 1, 2 do
+		local t = i / 2
+		local simEvents =
+			MatchRules.step(match, direct(startX + (drv.padX - startX) * t, startZ + (drv.padZ - startZ) * t), P2_HOME, DT)
+		for _, event in simEvents do
+			table.insert(events, event)
+		end
+	end
+	return events
+end
+
+-- Serve on side 1: the puck is held at (0, SERVE_Z) for the kickoff.
+local function sideOneServe(): MatchRules.MatchState
+	local match = MatchRules.createMatch()
+	match.sim.goalSide = 2
+	match.phase = "goalPause"
+	match.phaseTimer = DT
+	MatchRules.step(match, nil, P2_HOME, DT)
+	return match
+end
+
+test("PAD: pressing into a held puck builds no deadzone; a fresh drag launches cleanly; a parked press adds nothing", function()
+	-- 1. Press forward into the held serve puck for ~0.4s, then pull back.
+	local pullBack: { [boolean]: number } = {}
+	for _, legacy in { false, true } do
+		local match = sideOneServe()
+		local m = match.sim.mallets[1]
+		local drv = newPadDriver(match.sim, legacy)
+		for _ = 1, 24 do
+			padFrame(match, drv, 0, -0.4)
+		end
+		check(m.blocked, "press never reached the held puck")
+		local z0 = m.z
+		for _ = 1, 3 do
+			padFrame(match, drv, 0, 0.5)
+		end
+		pullBack[legacy] = m.z - z0
+	end
+	check(pullBack[false] > 1.2, `PAD pull-back after a press moved only {pullBack[false]} (deadzone)`)
+	check(pullBack[true] < 0.1, `legacy PAD should show the deadzone (moved {pullBack[true]})`)
+
+	-- 2. Press into the held puck, keep holding still through the release,
+	-- then a fresh 18 studs/s drag: the launch follows the drag (a push from
+	-- rest against the puck, so below a full 18 swing), not the stored press.
+	local launch: { [boolean]: number } = {}
+	local idleLaunch: { [boolean]: number } = {}
+	for _, legacy in { false, true } do
+		local match = sideOneServe()
+		local drv = newPadDriver(match.sim, legacy)
+		for _ = 1, 24 do
+			padFrame(match, drv, 0, -0.4)
+		end
+		local idle = 0
+		while match.phase == "kickoff" do
+			padFrame(match, drv, 0, 0)
+		end
+		for _ = 1, 6 do
+			local hit = firstEvent(padFrame(match, drv, 0, 0), "malletHit")
+			if hit then
+				idle = math.max(idle, hit.speed)
+			end
+		end
+		idleLaunch[legacy] = math.max(idle, TableSim.puckSpeed(match.sim))
+		local speed = 0
+		for _ = 1, 12 do
+			local hit = firstEvent(padFrame(match, drv, 0, -0.3), "malletHit")
+			if hit then
+				speed = math.max(speed, hit.speed)
+			end
+		end
+		launch[legacy] = math.max(speed, idleLaunch[legacy])
+	end
+	check(idleLaunch[false] < 1, `a still finger launched the released puck at {idleLaunch[false]}`)
+	check(launch[false] >= 10 and launch[false] <= 32, `fresh 18 studs/s drag launched at {launch[false]} (expected 10-32)`)
+	check(launch[true] < 5, `legacy PAD should swallow the fresh drag in its stored press (launched {launch[true]})`)
+
+	-- 3. A parked press against a wall-pinned puck adds no strike speed.
+	local match = MatchRules.createMatch()
+	match.phase = "playing"
+	match.sim.puckHeld = false
+	local state = match.sim
+	local m = state.mallets[1]
+	local wallX = HALF_W - TableConfig.puckRadius
+	local drv = newPadDriver(state, false)
+	for _ = 1, 30 do
+		state.puckX, state.puckZ, state.puckVX, state.puckVZ = 0, -6, 0, 0
+		padFrame(match, drv, (4.5 - drv.padX) / 4, (8 - drv.padZ) / 4)
+	end
+	local peakStrike, peakPuck = 0, 0
+	for i = 1, 60 do
+		state.puckX, state.puckZ, state.puckVX, state.puckVZ = wallX, 8, 0, 0
+		padFrame(match, drv, if i <= 10 then 0.4 else 0, 0)
+		if i > 12 then
+			peakStrike = math.max(peakStrike, math.sqrt(m.strikeVX ^ 2 + m.strikeVZ ^ 2))
+			peakPuck = math.max(peakPuck, TableSim.puckSpeed(state))
+		end
+	end
+	check(peakStrike < 1, `parked PAD press generated strike speed {peakStrike}`)
+	check(peakPuck <= TableConfig.pinchMinSpeed + 1e-3, `parked PAD press flung the pinned puck to {peakPuck}`)
+end)
+
+test("mallet-driven pinch: full-speed lunges into wall/corner-pinned pucks never jump or embed the puck", function()
 	local cfg = TableConfig
 	local wallX = HALF_W - cfg.puckRadius
 	local cornerLimit = HALF_W + HALF_L - cfg.cornerChamfer - cfg.puckRadius * math.sqrt(2)
@@ -733,8 +994,13 @@ test("mallet-driven pinch: 100 studs/s lunges into wall/corner-pinned pucks neve
 						TableSim.step(state, direct(tx, tz), P2_HOME, DT)
 						assertInvariants(state, `{label} step {i}`)
 						assertNoOverlap(state, `{label} step {i}`)
+						-- Pinch zone only: a puck that has already escaped at
+						-- max speed may graze a goalpost far from the mallet,
+						-- whose exact projection is not a pinch jump.
 						local moved = distance(state.puckX, state.puckZ, lastX, lastZ)
-						check(moved <= bound, `{label} step {i}: puck jumped {moved} (bound {bound})`)
+						if distance(lastX, lastZ, m.x, m.z) < CONTACT + 1 then
+							check(moved <= bound, `{label} step {i}: puck jumped {moved} (bound {bound})`)
+						end
 						lastX, lastZ = state.puckX, state.puckZ
 					end
 				end
@@ -980,7 +1246,7 @@ test("bot vs bot: deterministic first-to-7 match finishes cleanly", function()
 	check(aTicks <= TICK_CAP * 0.75, `bot match took {aTicks} ticks: not well inside the {TICK_CAP} cap`)
 	local b1, b2, bTicks, bWinner = runBotMatch(17, 36)
 	check(a1 == b1 and a2 == b2 and aTicks == bTicks and aWinner == bWinner, "same seeds produced different matches")
-	-- WALL positions against maxMalletStrikeSpeed (42), not the 100 tracking cap.
+	-- WALL positions against maxMalletStrikeSpeed (42), not the 76 tracking cap.
 	check(aPeak >= 38 and aPeak <= 42, `WALL bot peak speed {aPeak} outside 38-42 studs/s`)
 
 	-- Serves/clears and routine rally hits stay fair, not constant lasers.
@@ -1546,6 +1812,270 @@ test("SHARK bait: holds a slow puck <= 0.2s, snaps, never stalls; anti-spam lane
 		check(arrivedX ~= nil, `SHARK serve never reached the far end (parked {parkX})`)
 		check((arrivedX :: number) * parkX < 0, `SHARK served at x {arrivedX} into the parked side {parkX}`)
 	end
+end)
+
+----------------------------------------------------------------------------
+-- 4c. Humanized bots (PR #7 quirk regressions)
+----------------------------------------------------------------------------
+
+-- A side-2 bot settled at its home (puck parked on the far half), then the
+-- puck is set rolling at (x0, z0) with (vx, vz). Returns the time of the
+-- bot's first touch (-1 if none in 2s), the puck velocity right after it, the
+-- deepest (most negative) z the bot's mallet reached, and whether it conceded.
+local function rollerAtBot(id: string, x0: number, z0: number, vx: number, vz: number, seed: number): (number, number, number, boolean)
+	local match = MatchRules.createMatch()
+	local bot = BotBrain.create(BotBrain.getProfile(id), seed)
+	local sim = match.sim
+	match.phase = "playing"
+	sim.puckHeld = false
+	for _ = 1, 120 do
+		TableSim.placePuck(sim, 0, 9)
+		MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+	end
+	TableSim.placePuck(sim, x0, z0)
+	sim.puckVX, sim.puckVZ = vx, vz
+	local m = sim.mallets[2]
+	local deepest = m.z
+	for i = 1, math.ceil(2 / DT) do
+		local events = MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+		deepest = math.min(deepest, m.z)
+		for _, event in events do
+			if event.kind == "malletHit" and event.side == 2 then
+				return i * DT, sim.puckVZ, deepest, false
+			elseif event.kind == "goal" then
+				return i * DT, sim.puckVZ, deepest, true
+			end
+		end
+	end
+	return -1, 0, deepest, false
+end
+
+test("bot serve: every bot stages on a clean runway behind the held serve puck and opens with one forward stroke", function()
+	for _, id in ROSTER_IDS do
+		for _, parkX in { 2.5, -2.5 } do
+			local label = `{id} serve (player parked at {parkX})`
+			local match = MatchRules.createMatch()
+			local bot = BotBrain.create(BotBrain.getProfile(id), 7)
+			local sim = match.sim
+			local m = sim.mallets[2]
+			-- Opening goal for side 1, so the serve is held on the bot's half.
+			sim.goalSide = 1
+			match.phase = "goalPause"
+			match.phaseTimer = DT
+			local playStart: number? = nil
+			local strikeTime: number? = nil
+			for i = 1, math.ceil(3 / DT) do
+				local events = MatchRules.step(match, direct(parkX, 11), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+				if match.phase == "kickoff" and sim.puckHeld then
+					check(not m.blocked, `{label}: pushed into the held serve puck during the kickoff`)
+					check(
+						distance(m.x, m.z, sim.puckX, sim.puckZ) > CONTACT + 0.3,
+						`{label}: staged inside the serve puck's reach during the kickoff`
+					)
+				end
+				if match.phase == "playing" and playStart == nil then
+					playStart = i * DT
+				end
+				local hit = firstEvent(events, "malletHit")
+				if hit and hit.side == 2 then
+					strikeTime = i * DT - (playStart or 0)
+					check(sim.puckVZ > 20, `{label}: opening stroke left at vz {sim.puckVZ} (not one forward stroke)`)
+					break
+				end
+			end
+			check(strikeTime ~= nil, `{label}: never served`)
+			check((strikeTime :: number) <= 0.5, `{label}: took {strikeTime}s to serve (orbit dance)`)
+		end
+	end
+end)
+
+test("CHASER: beginner pace on 40-speed shots, and meets a rolling puck at its goal from the front", function()
+	-- Straight 40 shots down every lane: soft/medium returns, no rockets.
+	local touches, maxTouch, seed = 0, 0, 500
+	for _, x0 in { -2.5, -1, 0, 1, 2.5 } do
+		for _, z0 in { 4, 7, 10 } do
+			for _, dx in { -0.5, 0, 0.5 } do
+				seed += 1
+				local _, touch = shotAtBot(BotBrain.getProfile("CHASER"), x0, z0, math.clamp(x0 + dx, -2.3, 2.3), 0, 40, seed)
+				if touch > 0 then
+					touches += 1
+					maxTouch = math.max(maxTouch, touch)
+				end
+			end
+		end
+	end
+	check(touches >= 40, `CHASER touched only {touches}/45 straight 40 shots`)
+	check(maxTouch < 52, `CHASER returned a 40 shot at {maxTouch} (beginner rocket)`)
+
+	-- A 10 studs/s roller heading at its goal: block it forward from the
+	-- front, never orbit behind it into the crease.
+	for _, case in { { 0, -3, 0, -10 }, { 2, -4, -2, -9.8 }, { -2, -2, 1.5, -9.9 }, { 0, -6, 0, -10 } } do
+		local label = `CHASER vs roller from ({case[1]}, {case[2]})`
+		local t, vzAfter, deepest, conceded = rollerAtBot("CHASER", case[1], case[2], case[3], case[4], 5)
+		check(not conceded and t > 0, `{label}: never touched it (conceded {conceded})`)
+		check(vzAfter > 0, `{label}: first touch left the puck heading at its own goal (vz {vzAfter})`)
+		check(deepest > -(HALF_L - 3), `{label}: backed into its crease (mallet z {deepest})`)
+	end
+end)
+
+test("SHARK/BANKER: strike a rolling 8-speed puck promptly (no glued slide); SHARK's trap still soaks a 48 shot", function()
+	local cases = { { 2, -5, 8, 0 }, { -2, -5, -8, 0 }, { 0, -4, 0, 8 }, { -1, -7, 5.6, -5.6 }, { 0, -6, 8, 0 }, { 3, -6, -5.6, 5.6 } }
+	for _, id in { "SHARK", "BANKER" } do
+		for _, case in cases do
+			for _, seed in { 9, 7 } do
+				local t = rollerAtBot(id, case[1], case[2], case[3], case[4], seed)
+				check(
+					t > 0 and t <= 0.55,
+					`{id} took {t}s on an 8-speed puck rolling ({case[3]}, {case[4]}) from ({case[1]}, {case[2]}) seed {seed}`
+				)
+			end
+		end
+	end
+	-- Hand inertia must not delay the pullback trap.
+	for _, case in { { 0, 0.6, 48 }, { 1, 0, 50 }, { -1, -1.5, 56 } } do
+		local scored, rebound = shotAtBot(BotBrain.getProfile("SHARK"), case[1], 3, case[2], 0, case[3], 21)
+		check(scored == false and rebound >= 0, `SHARK missed a {case[3]} shot`)
+		check(rebound <= 12, `SHARK trap let a {case[3]} shot rebound at {rebound}`)
+	end
+end)
+
+test("SHARK bank reads: save rate fades smoothly with speed; routine banks saved, hard banks can beat it", function()
+	local shark = BotBrain.getProfile("SHARK")
+	-- Save rate falls smoothly with bank speed.
+	local function bankSaves(speed: number): number
+		local saves, shots, seed = 0, 0, 100
+		for _, x0 in { -3, 0, 3 } do
+			for _, z0 in { 3, 6 } do
+				for _, tx in { -2, -1, 0, 1, 2 } do
+					for _, rail in { -1, 1 } do
+						seed += 1
+						local scored = shotAtBot(shark, x0, z0, tx, rail, speed, seed)
+						if scored ~= nil then
+							shots += 1
+							if not scored then
+								saves += 1
+							end
+						end
+					end
+				end
+			end
+		end
+		return saves / shots
+	end
+	local rates = {}
+	for i, speed in { 42, 48, 54, 60, 66 } do
+		rates[i] = bankSaves(speed)
+	end
+	check(rates[1] >= 0.95, `SHARK saved only {rates[1]} of 42-speed banks`)
+	check(rates[5] <= 0.6, `SHARK still saved {rates[5]} of 66-speed banks: hard banks should beat it`)
+	for i = 2, 5 do
+		check(rates[i] <= rates[i - 1] + 0.05, `bank saves rose with speed ({rates[i - 1]} -> {rates[i]})`)
+		check(rates[i - 1] - rates[i] <= 0.4, `bank saves fell off a cliff ({rates[i - 1]} -> {rates[i]})`)
+	end
+	print(
+		string.format(
+			"      SHARK bank saves 42/48/54/60/66: %.0f%% %.0f%% %.0f%% %.0f%% %.0f%%",
+			rates[1] * 100,
+			rates[2] * 100,
+			rates[3] * 100,
+			rates[4] * 100,
+			rates[5] * 100
+		)
+	)
+end)
+
+test("bot hands: smooth inertia (no 120Hz snaps), calm home stance, jitter only re-rolled on real changes", function()
+	-- 1. No per-substep velocity snaps: outside puck contact and teleports,
+	-- the commanded hand velocity changes by at most accel * dt (+ wall clamps).
+	for _, id in ROSTER_IDS do
+		local profile = BotBrain.getProfile(id)
+		local match = MatchRules.createMatch()
+		local bots = { BotBrain.create(profile, 11), BotBrain.create(BotBrain.getProfile("WALL"), 29) }
+		local sim = match.sim
+		local m = sim.mallets[1]
+		local prevVX, prevVZ = 0, 0
+		local snaps, counted = 0, 0
+		for _ = 1, 9000 do
+			local wasBlocked, teleports = m.blocked, sim.teleportCount
+			local i1 = BotBrain.computeInput(bots[1], sim, match, 1, DT)
+			local i2 = BotBrain.computeInput(bots[2], sim, match, 2, DT)
+			local vx, vz = (i1.targetX - m.x) / DT, (i1.targetZ - m.z) / DT
+			MatchRules.step(match, i1, i2, DT)
+			if sim.teleportCount == teleports and not wasBlocked and match.phase == "playing" then
+				counted += 1
+				if math.sqrt((vx - prevVX) ^ 2 + (vz - prevVZ) ^ 2) > 20 then
+					snaps += 1
+				end
+			end
+			prevVX, prevVZ = vx, vz
+			if match.phase == "matchOver" then
+				break
+			end
+		end
+		local perMinute = snaps / (counted * DT) * 60
+		check(perMinute < 15, `{id} hand snapped {perMinute} times/min (> 20 studs/s in one substep)`)
+	end
+
+	-- 2. Calm stance: a slow drift of the puck on the far half doesn't make a
+	-- settled defender micro-track it, but a real shift still moves it.
+	for _, id in { "WALL", "BANKER", "SHARK" } do
+		local match = MatchRules.createMatch()
+		local sim = match.sim
+		local bot = BotBrain.create(BotBrain.getProfile(id), 5)
+		local m = sim.mallets[2]
+		match.phase = "playing"
+		sim.puckHeld = false
+		TableSim.placePuck(sim, -3, 6)
+		for _ = 1, 120 do
+			sim.puckX, sim.puckZ, sim.puckVX, sim.puckVZ = -3, 6, 0, 0
+			MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+		end
+		local moving = 0
+		for i = 1, 180 do
+			sim.puckX, sim.puckZ, sim.puckVX, sim.puckVZ = -3 + 2 * i * DT, 6, 2, 0
+			local px, pz = m.x, m.z
+			MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+			if distance(px, pz, m.x, m.z) > 1e-4 then
+				moving += 1
+			end
+		end
+		check(moving <= 20, `{id} micro-tracked a slow far drift on {moving}/180 ticks`)
+		local x0, z0 = m.x, m.z
+		for _ = 1, 120 do
+			sim.puckX, sim.puckZ, sim.puckVX, sim.puckVZ = 4, 6, 0, 0
+			MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+		end
+		check(distance(x0, z0, m.x, m.z) > 0.3, `{id} ignored a real shift of the puck`)
+	end
+
+	-- 3. Toggling between intercept and home (no strike, no reset) keeps the
+	-- same aim/intercept/drift error instead of re-rolling it on every flip.
+	local match = MatchRules.createMatch()
+	local sim = match.sim
+	local bot = BotBrain.create(BotBrain.getProfile("WALL"), 13)
+	match.phase = "playing"
+	sim.puckHeld = false
+	TableSim.placePuck(sim, 1, 6)
+	for _ = 1, 30 do
+		MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+	end
+	local aim, intercept, drift = bot.aimJitter, bot.interceptJitter, bot.driftJitter
+	local flips, lastMode = 0, bot.mode
+	for i = 1, 240 do
+		-- Drift toward / away from the bot on the far half, flipping its plan.
+		local toward = (i // 20) % 2 == 0
+		sim.puckX, sim.puckZ, sim.puckVX, sim.puckVZ = 1, 6, 0, if toward then -6 else 0
+		MatchRules.step(match, direct(0, 12), BotBrain.computeInput(bot, sim, match, 2, DT), DT)
+		if bot.mode ~= lastMode then
+			flips += 1
+			lastMode = bot.mode
+		end
+	end
+	check(flips >= 6, `test setup: the bot only changed plan {flips} times`)
+	check(
+		bot.aimJitter == aim and bot.interceptJitter == intercept and bot.driftJitter == drift,
+		"aim/intercept/drift error re-rolled on a plan flip"
+	)
 end)
 
 ----------------------------------------------------------------------------

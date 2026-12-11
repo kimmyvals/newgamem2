@@ -40,8 +40,8 @@ export type Config = {
 	-- Integration
 	substepDt: number,
 	velocityWindowSec: number,
-	-- After a mallet hit banks off a rail, that mallet's follow-through cannot
-	-- re-trap the puck for this long.
+	-- After a mallet hit banks forward off a flat side rail, that mallet's
+	-- follow-through cannot re-trap the puck for this long.
 	railGraceSec: number,
 
 	-- Hard-blocker pinch: bounded tangential puck slide along a wall
@@ -72,7 +72,7 @@ local config: Config = {
 	malletHandleHeight = 0.7,
 
 	maxPuckSpeed = 66, -- hardest real-table slap shots
-	maxMalletMoveSpeed = 100, -- mallet tracks the finger/cursor with no visible lag
+	maxMalletMoveSpeed = 76, -- snappy finger/cursor tracking without overshooting slow pucks
 	maxMalletStrikeSpeed = 42, -- full-arm swing: the most a mallet can transfer into the puck
 
 	wallRestitution = 0.88, -- lively rails so bank shots hold speed

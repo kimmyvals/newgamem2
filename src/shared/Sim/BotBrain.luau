@@ -7,7 +7,10 @@
 	Every bot plays by TableSim's rules: it only emits a direct-mode
 	MalletInput whose step is capped to a fraction of maxMalletStrikeSpeed and
 	clamped to its own half and chamfers. Strength comes from decisions, not
-	from cheating physics.
+	from cheating physics. The hand has inertia: its velocity steers toward the
+	plan at the profile's `accel` (braking smoothly into a resting spot, never
+	braking a strike), so no 120Hz substep snaps it from one direction to
+	another.
 
 	All reasoning happens in a "local" frame where the bot defends the +Z goal
 	(side 1 layout); side 2 mirrors z (x is unchanged, the table is symmetric).
@@ -24,8 +27,9 @@
 	            only, so sharp 1-rail banks beat it.
 	  4 BANKER  mid-depth; banks (exact 1-rail math) into the open lane on
 	            serves, clears and drives. Slow to recover from wide angles.
-	  5 SHARK   reads routine 1-rail banks on defense (hard banks above
-	            bankReadMaxSpeed still fool it), pulls back to trap fast shots,
+	  5 SHARK   reads routine 1-rail banks on defense (it misjudges the
+	            exit angle smoothly more above bankReadSoftSpeed, so hard,
+	            sharp banks can still beat it), pulls back to trap fast shots,
 	            baits slow pucks for <= 0.2s then snaps straight or bank into
 	            the open lane, biases against repeated attack lanes, and reads
 	            the opponent's kickoff stance for its serve.
@@ -34,7 +38,12 @@
 	own-goal-safe clear that gets behind the puck (locking its aim for a beat
 	so two readers never chase each other's twitches), and a deadlock-safe
 	route-around orbit plus a seeded stuck-breaker so no matchup ever freezes
-	on a dead puck.
+	on a dead puck. Aim/intercept/drift jitter is re-rolled only on real
+	changes of situation (an opponent strike, a serve reset, a fresh
+	possession), never on mode flips, and the resting home spot ignores small
+	puck drifts, so a defender holds a calm stance. A serving bot stages on a
+	clean runway behind the held serve puck, and a puck rolling at the bot's
+	goal is met from the front, never orbited from behind.
 ]]
 
 local MatchRules = require("./MatchRules")
@@ -54,6 +63,7 @@ export type BotProfile = {
 	name: string, -- HUD label, e.g. "3 WALL"
 	tier: number, -- 1 (easiest) .. 5 (boss)
 	speedScale: number, -- fraction of config.maxMalletStrikeSpeed the bot may move at
+	accel: number, -- studs/s^2: how fast the hand can change velocity (inertia)
 	recoverSpeedScale: number, -- speed cap (same units) while moving back toward its goal
 	homeDepth: number, -- home position distance from the goal center
 	arcMaxAngle: number, -- radians: how far the home arc swings to either side
@@ -75,7 +85,8 @@ export type BotProfile = {
 	commitTime: number, -- seconds of forced follow-through after the bot's own strike
 	shotStyle: ShotStyle,
 	readsBanks: boolean, -- predicts one flat side-rail bounce on defense
-	bankReadMaxSpeed: number, -- banks faster than this fool even a bank reader (it reads them straight)
+	bankReadSoftSpeed: number, -- banks faster than this are misjudged, smoothly more with speed...
+	bankReadMaxSpeed: number, -- ...up to the full BANK_MISREAD at this speed
 	trapMinSpeed: number, -- incoming speed that triggers a pullback trap (0 = never)
 	trapSpeed: number, -- studs/s the mallet retreats through a trap
 	trapDepth: number, -- trap line distance from the goal center
@@ -91,6 +102,9 @@ export type Bot = {
 	interceptJitter: number,
 	driftJitter: number,
 	mode: string,
+	-- Hand velocity in the local frame (inertia).
+	vx: number,
+	vz: number,
 	-- Delayed puck observations (ring buffer) for reaction time.
 	obsX: { number },
 	obsZ: { number },
@@ -101,6 +115,10 @@ export type Bot = {
 	lastTeleport: number,
 	-- Transient tactical state (cleared by setProfile / resets).
 	seenHitTime: number,
+	seenOppHitTime: number,
+	stageTimer: number,
+	homeX: number,
+	homeZ: number,
 	commitTimer: number,
 	pullTimer: number,
 	pullDX: number,
@@ -136,6 +154,19 @@ local TRAP_HOLD = 0.05 -- seconds the pullback continues past predicted contact
 local BAIT_MAX_SPEED = 7
 local LOCK_SEC = 0.9
 local STUCK_SEC = 0.3 -- a clear that hasn't moved the puck this long re-rolls its angle
+local HOME_DEADZONE = 0.35 -- studs the ideal home spot must drift before a settled bot follows it
+local HOME_SETTLED = 0.05 -- studs from its home spot at which the hand counts as settled
+local SERVE_RUNWAY = 1.8 -- studs of clear runway behind the held serve puck
+local SETTLE_MAX_SPEED = 4 -- precision shooters only settle their feet on a puck slower than this
+local SETTLE_SLIP = 5 -- ...and only while sliding sideways faster than this
+local STAGE_SETTLE_MAX = 0.18 -- seconds a precision shooter may settle once aligned
+local BAIT_SHADOW = 0.9 -- extra studs a baiting SHARK hangs back from the staging point
+local BAIT_RANGE = 1.8 -- bait aborts once the puck is this far past the shadow spot
+local ROLLER_SPEED = 3 -- a puck rolling at the goal faster than this is met from the front
+local RUNWAY_MAX = 1.6 -- studs: longest wind-up behind the staging point
+local ROLLING_ALIGN = 0.45 -- studs of lateral slack on a rolling puck (any profile)
+local ROLL_LEAD_MAX = 0.3 -- seconds: longest lead on a rolling puck
+local BANK_MISREAD = 2.0 -- fraction of a bank's exit angle a reader misses at bankReadMaxSpeed
 
 local function profile(p: BotProfile): BotProfile
 	return table.freeze(p)
@@ -145,7 +176,8 @@ local CHASER = profile({
 	id = "CHASER",
 	name = "1 CHASER",
 	tier = 1,
-	speedScale = 0.8,
+	speedScale = 0.7,
+	accel = 380,
 	recoverSpeedScale = 0.42,
 	homeDepth = 4.6,
 	arcMaxAngle = 1.1,
@@ -161,12 +193,13 @@ local CHASER = profile({
 	strikeReach = 3.4,
 	jabLeadTime = 0.17,
 	reactionTime = 0.2,
-	jabSpeedScale = 0.7,
-	clearSpeedScale = 0.55,
+	jabSpeedScale = 0.36,
+	clearSpeedScale = 0.48,
 	alignTolerance = 0.6,
 	commitTime = 0.1,
 	shotStyle = "loose",
 	readsBanks = false,
+	bankReadSoftSpeed = 0,
 	bankReadMaxSpeed = 0,
 	trapMinSpeed = 0,
 	trapSpeed = 0,
@@ -181,6 +214,7 @@ local RUSHER = profile({
 	name = "2 RUSHER",
 	tier = 2,
 	speedScale = 0.9,
+	accel = 750,
 	recoverSpeedScale = 0.62,
 	homeDepth = 8.4,
 	arcMaxAngle = 0.5,
@@ -202,6 +236,7 @@ local RUSHER = profile({
 	commitTime = 0.18,
 	shotStyle = "straight",
 	readsBanks = false,
+	bankReadSoftSpeed = 0,
 	bankReadMaxSpeed = 0,
 	trapMinSpeed = 0,
 	trapSpeed = 0,
@@ -216,6 +251,7 @@ local WALL = profile({
 	name = "3 WALL",
 	tier = 3,
 	speedScale = 0.95,
+	accel = 1200,
 	recoverSpeedScale = 0.95,
 	homeDepth = 2.9,
 	arcMaxAngle = 0.85,
@@ -237,6 +273,7 @@ local WALL = profile({
 	commitTime = 0,
 	shotStyle = "controlled",
 	readsBanks = false,
+	bankReadSoftSpeed = 0,
 	bankReadMaxSpeed = 0,
 	trapMinSpeed = 0,
 	trapSpeed = 0,
@@ -251,6 +288,7 @@ local BANKER = profile({
 	name = "4 BANKER",
 	tier = 4,
 	speedScale = 0.97,
+	accel = 750,
 	recoverSpeedScale = 0.8,
 	homeDepth = 3.8,
 	arcMaxAngle = 0.8,
@@ -272,6 +310,7 @@ local BANKER = profile({
 	commitTime = 0,
 	shotStyle = "bank",
 	readsBanks = false,
+	bankReadSoftSpeed = 0,
 	bankReadMaxSpeed = 0,
 	trapMinSpeed = 0,
 	trapSpeed = 0,
@@ -286,6 +325,7 @@ local SHARK = profile({
 	name = "5 SHARK",
 	tier = 5,
 	speedScale = 1.0,
+	accel = 900,
 	recoverSpeedScale = 1.0,
 	homeDepth = 3.2,
 	arcMaxAngle = 0.85,
@@ -307,7 +347,8 @@ local SHARK = profile({
 	commitTime = 0,
 	shotStyle = "adaptive",
 	readsBanks = true,
-	bankReadMaxSpeed = 50,
+	bankReadSoftSpeed = 36,
+	bankReadMaxSpeed = 60,
 	trapMinSpeed = 46,
 	trapSpeed = 15,
 	trapDepth = 4.4,
@@ -354,10 +395,14 @@ end
 -- Clear every transient read/plan; keeps profile and rng.
 local function resetTransient(bot: Bot)
 	bot.mode = "home"
+	bot.vx, bot.vz = 0, 0
 	bot.obsHead = 0
 	bot.obsCount = 0
 	bot.lastTeleport = -1
 	bot.seenHitTime = -math.huge
+	bot.seenOppHitTime = -math.huge
+	bot.stageTimer = 0
+	bot.homeX, bot.homeZ = 0 / 0, 0 / 0
 	bot.commitTimer = 0
 	bot.pullTimer = 0
 	bot.pullDX, bot.pullDZ = 0, 1
@@ -392,6 +437,8 @@ function BotBrain.create(profileArg: BotProfile?, seed: number?): Bot
 		interceptJitter = 0,
 		driftJitter = 0,
 		mode = "home",
+		vx = 0,
+		vz = 0,
 		obsX = table.create(OBS_CAPACITY, 0),
 		obsZ = table.create(OBS_CAPACITY, 0),
 		obsVX = table.create(OBS_CAPACITY, 0),
@@ -400,6 +447,10 @@ function BotBrain.create(profileArg: BotProfile?, seed: number?): Bot
 		obsCount = 0,
 		lastTeleport = -1,
 		seenHitTime = -math.huge,
+		seenOppHitTime = -math.huge,
+		stageTimer = 0,
+		homeX = 0,
+		homeZ = 0,
 		commitTimer = 0,
 		pullTimer = 0,
 		pullDX = 0,
@@ -469,12 +520,16 @@ local function reachable(cfg: Config, x: number, z: number): boolean
 end
 
 local function setMode(bot: Bot, mode: string)
-	if bot.mode ~= mode then
-		bot.mode = mode
-		bot.aimJitter = jitter(bot, bot.profile.aimVariance)
-		bot.interceptJitter = jitter(bot, bot.profile.interceptError)
-		bot.driftJitter = jitter(bot, 1)
-	end
+	bot.mode = mode
+end
+
+-- Fresh aim/intercept/drift error. Rolled only when the situation really
+-- changes (opponent strike, serve reset, fresh possession), never on a mode
+-- flip, so a bot toggling between two plans doesn't twitch between two aims.
+local function rerollJitter(bot: Bot)
+	bot.aimJitter = jitter(bot, bot.profile.aimVariance)
+	bot.interceptJitter = jitter(bot, bot.profile.interceptError)
+	bot.driftJitter = jitter(bot, 1)
 end
 
 ----------------------------------------------------------------------------
@@ -515,11 +570,26 @@ function BotBrain.bankWallZ(cfg: Config, px: number, pz: number, tx: number, tz:
 	return zWall
 end
 
+-- How badly a bank reader misjudges a 1-rail bounce at this puck speed:
+-- 0 = exact; it grows smoothly (quadratically) from bankReadSoftSpeed and
+-- reaches BANK_MISREAD at bankReadMaxSpeed. The reader underestimates the
+-- exit angle by that fraction, so the miss grows with the bank's speed and
+-- sharpness, with no speed cliff.
+local function bankMisread(p: BotProfile, speed: number): number
+	local span = p.bankReadMaxSpeed - p.bankReadSoftSpeed
+	if span <= 1e-6 then
+		return if speed <= p.bankReadSoftSpeed then 0 else BANK_MISREAD
+	end
+	local k = math.clamp((speed - p.bankReadSoftSpeed) / span, 0, 1)
+	return k * k * BANK_MISREAD
+end
+
 --[[
 	Follow a puck from (x, z) with velocity (vx, vz), vz > 0 (local frame,
 	heading at the bot), to the line z = zLine. With readBanks, one flat
-	side-rail bounce on the way is reflected exactly; otherwise the straight
-	line runs through the rail (the reader is fooled by banks).
+	side-rail bounce on the way is reflected (its exit angle underestimated by
+	the `misread` fraction); otherwise the straight line runs through the rail
+	(the reader is fooled by banks).
 	Returns x at the line, the time to it, and the start of the final leg
 	(x, z, vx, vz, its start time).
 ]]
@@ -530,7 +600,8 @@ local function pathToLine(
 	vx: number,
 	vz: number,
 	zLine: number,
-	readBanks: boolean
+	readBanks: boolean,
+	misread: number
 ): (number, number, number, number, number, number, number)
 	local t = (zLine - z) / vz
 	local xl = x + vx * t
@@ -541,7 +612,7 @@ local function pathToLine(
 		if tw >= 0 and tw < t then
 			local zw = z + vz * tw
 			if math.abs(zw) < flatRailLimit(cfg) then
-				local nvx = -vx * cfg.wallRestitution
+				local nvx = -vx * cfg.wallRestitution * (1 - misread)
 				local rem = t - tw
 				return wallX + nvx * rem, t, wallX, zw, nvx, vz, tw
 			end
@@ -551,8 +622,9 @@ local function pathToLine(
 end
 
 -- Extrapolate the observed puck over `lead` seconds. Bank readers reflect a
--- flat-rail crossing; everyone else just clamps at the rail. The read never
--- leaves the table (end walls / goal mouths).
+-- flat-rail crossing (misjudged by `misread`, see bankMisread); everyone else
+-- just clamps at the rail. The read never leaves the table (end walls / goal
+-- mouths).
 local function extrapolate(
 	cfg: Config,
 	x: number,
@@ -560,7 +632,8 @@ local function extrapolate(
 	vx: number,
 	vz: number,
 	lead: number,
-	readBanks: boolean
+	readBanks: boolean,
+	misread: number
 ): (number, number, number, number)
 	local W = cfg.width * 0.5 - cfg.puckRadius
 	local nx = x + vx * lead
@@ -568,8 +641,9 @@ local function extrapolate(
 	if math.abs(nx) > W then
 		if readBanks and math.abs(nz) < flatRailLimit(cfg) then
 			local s = signOf(nx)
-			nx = s * W - (nx - s * W) * cfg.wallRestitution
-			vx = -vx * cfg.wallRestitution
+			local e = cfg.wallRestitution * (1 - misread)
+			nx = s * W - (nx - s * W) * e
+			vx = -vx * e
 			nx = math.clamp(nx, -W, W)
 		else
 			nx = math.clamp(nx, -W, W)
@@ -723,6 +797,24 @@ local function chooseShot(
 	return dx, dz, false
 end
 
+-- Wind-up point behind the puck on the shot line (dx, dz). A hand with
+-- inertia needs runway to reach its drive speed (and fill TableSim's strike
+-- window) before contact, so it sits that much behind the staging distance,
+-- shortened wherever a wall is in the way so it is always reachable.
+local function windupPoint(bot: Bot, cfg: Config, px: number, pz: number, dx: number, dz: number): (number, number)
+	local p = bot.profile
+	local stage = cfg.puckRadius + cfg.malletRadius + BEHIND_GAP
+	local driveSpeed = math.min(p.clearSpeedScale, p.speedScale) * cfg.maxMalletStrikeSpeed
+	local runway =
+		math.min(driveSpeed * driveSpeed / (2 * p.accel) + driveSpeed * cfg.velocityWindowSec, RUNWAY_MAX)
+	local bx, bz = px - dx * (stage + runway), pz - dz * (stage + runway)
+	while runway > 0.05 and not reachable(cfg, bx, bz) do
+		runway *= 0.5
+		bx, bz = px - dx * (stage + runway), pz - dz * (stage + runway)
+	end
+	return bx, bz
+end
+
 -- Get behind the puck along the shot line (dx, dz), routing around it, then
 -- drive through. Returns the target, whether it is driving through, and
 -- whether the mallet is staged (aligned behind the puck, ready to strike).
@@ -736,32 +828,58 @@ local function clearPuck(
 	dx: number,
 	dz: number,
 	approach: number,
-	slip: number
+	slip: number,
+	puckSpeed: number,
+	dt: number
 ): (number, number, boolean, boolean)
 	local contact = cfg.puckRadius + cfg.malletRadius
-	local stage = contact + BEHIND_GAP
 	local vx, vz = mx - px, mz - pz
 	local behind = -(vx * dx + vz * dz)
 	local perpX, perpZ = -dz, dx
 	local lateral = vx * perpX + vz * perpZ
-	local bx, bz = px - dx * stage, pz - dz * stage
+	local bx, bz = windupPoint(bot, cfg, px, pz, dx, dz)
 
-	if behind > contact * 0.6 and math.abs(lateral) < bot.profile.alignTolerance then
+	-- Nobody fine-aligns on a rolling puck: precision tolerances only apply
+	-- to a slow one.
+	local tolerance = bot.profile.alignTolerance
+	if puckSpeed >= SETTLE_MAX_SPEED then
+		tolerance = math.max(tolerance, ROLLING_ALIGN)
+	end
+	if behind > contact * 0.6 and math.abs(lateral) < tolerance then
+		bot.stageTimer += dt
 		-- A mallet resting against the puck has no swing: TableSim reads
 		-- strike speed from the mallet's own motion, so back up to the
 		-- staging point first unless the drive is already under way.
 		if behind < contact + 0.2 and approach < 6 then
 			return bx, bz, false, true
 		end
-		-- Precision shooters set their feet first: a mallet still sliding
-		-- sideways would bend the shot (tangential transfer and an off-line
-		-- contact normal), so settle on the staging point, then drive.
-		if bot.profile.alignTolerance <= 0.2 and math.abs(slip) > 3 then
+		-- Precision shooters set their feet first on a slow puck: a mallet
+		-- still sliding sideways fast would bend the shot (tangential
+		-- transfer and an off-line contact normal). Only briefly, though: a
+		-- rolling puck is never shadowed, so after STAGE_SETTLE_MAX it drives.
+		if
+			bot.profile.alignTolerance <= 0.2
+			and puckSpeed < SETTLE_MAX_SPEED
+			and math.abs(slip) > SETTLE_SLIP
+			and bot.stageTimer < STAGE_SETTLE_MAX
+		then
 			return bx, bz, false, true
 		end
+		-- Drive along the shot line. If its end would leave the half (a puck
+		-- on the center line), pull it back along the line rather than letting
+		-- the half clamp bend the drive sideways off the shot.
 		local reach = bot.profile.strikeReach
-		return px + dx * reach, pz + dz * reach, true, true
+		local hx, hz = px + dx * reach, pz + dz * reach
+		while reach > -contact and not reachable(cfg, hx, hz) do
+			reach -= 0.25
+			hx, hz = px + dx * reach, pz + dz * reach
+		end
+		if not reachable(cfg, hx, hz) then
+			hx, hz = px + dx * bot.profile.strikeReach, pz + dz * bot.profile.strikeReach
+		end
+		return hx, hz, true, true
 	end
+	bot.stageTimer = 0
 
 	-- Route around the puck if the straight path to the staging point crosses it.
 	local sx, sz = bx - mx, bz - mz
@@ -880,6 +998,19 @@ local function homePosition(bot: Bot, cfg: Config, px: number, pz: number): (num
 	return math.sin(angle) * depth + antiSpamShift(bot), halfL - math.cos(angle) * depth
 end
 
+-- The home spot with a small hysteresis band: while the hand is still on its
+-- way it tracks the ideal spot smoothly, but once it has settled it only
+-- moves again when the ideal spot drifts more than HOME_DEADZONE away, so a
+-- defender holds a calm stance instead of micro-tracking every puck drift.
+local function settledHome(bot: Bot, mx: number, mz: number, x: number, z: number): (number, number)
+	local unset = bot.homeX ~= bot.homeX
+	local travelling = unset or (mx - bot.homeX) ^ 2 + (mz - bot.homeZ) ^ 2 > HOME_SETTLED ^ 2
+	if travelling or (x - bot.homeX) ^ 2 + (z - bot.homeZ) ^ 2 > HOME_DEADZONE ^ 2 then
+		bot.homeX, bot.homeZ = x, z
+	end
+	return bot.homeX, bot.homeZ
+end
+
 ----------------------------------------------------------------------------
 -- Main entry
 ----------------------------------------------------------------------------
@@ -894,25 +1025,35 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 	local contact = cfg.puckRadius + cfg.malletRadius
 	local stage = contact + BEHIND_GAP
 
+	if sim.teleportCount ~= bot.lastTeleport then
+		-- Serve reset / rematch: the hand was teleported to rest, and the
+		-- situation is new.
+		bot.vx, bot.vz = 0, 0
+		bot.homeX = 0 / 0
+		rerollJitter(bot)
+	elseif mallet.blocked and dt > 0 then
+		-- The puck pushed the hand back: its velocity is what it actually did.
+		bot.vx, bot.vz = (mallet.x - mallet.prevX) / dt, (mallet.z - mallet.prevZ) * flip / dt
+	end
+
 	-- Local frame: bot defends +Z. Reads use the reaction-delayed puck,
-	-- extrapolated over the delay (bank readers reflect a rail crossing).
+	-- extrapolated over the delay (bank readers reflect a rail crossing,
+	-- blurring smoothly as the bank gets faster).
 	local ox, oz, ovx, ovz = observe(bot, sim, dt)
 	local obsSpeed = math.sqrt(ovx * ovx + ovz * ovz)
-	local px, pz, pvx, pvz = extrapolate(
-		cfg,
-		ox,
-		oz * flip,
-		ovx,
-		ovz * flip,
-		p.reactionTime,
-		p.readsBanks and obsSpeed <= p.bankReadMaxSpeed
-	)
+	-- How much a hard bank is misjudged (and whether the angle is under- or
+	-- over-read) varies shot to shot with the seeded intercept error,
+	-- re-rolled on every opponent strike.
+	local misreadSpread = if p.interceptError > 0 then bot.interceptJitter / p.interceptError else 1
+	local px, pz, pvx, pvz =
+		extrapolate(cfg, ox, oz * flip, ovx, ovz * flip, p.reactionTime, p.readsBanks, bankMisread(p, obsSpeed) * misreadSpread)
 	local mx, mz = mallet.x, mallet.z * flip
 	local speed = math.sqrt(pvx * pvx + pvz * pvz)
 
-	-- Routine banks are read; a bank hit harder than bankReadMaxSpeed is
-	-- read as a straight line until it actually comes off the rail.
-	local readBank = p.readsBanks and speed <= p.bankReadMaxSpeed
+	-- Routine banks are read exactly; harder ones are misjudged more and
+	-- more until they actually come off the rail.
+	local readBank = p.readsBanks
+	local misread = bankMisread(p, speed) * misreadSpread
 
 	-- Opponent mallet read (visible position, smoothed velocity).
 	if dt > 0 and bot.oppX == bot.oppX then -- NaN until the first read
@@ -933,6 +1074,11 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 	end
 	if sim.lastHitSide ~= nil and sim.lastHitSide ~= side then
 		bot.serving = false
+		if sim.lastHitTime ~= bot.seenOppHitTime then
+			-- New opponent strike: a fresh read of a fresh shot.
+			bot.seenOppHitTime = sim.lastHitTime
+			rerollJitter(bot)
+		end
 	end
 
 	bot.commitTimer = math.max(bot.commitTimer - dt, 0)
@@ -944,6 +1090,9 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 	local tx: number, tz: number
 	local speedCap = p.speedScale
 	local drivingThrough = false
+	-- Chasing a moving carrot (jab, pullback, follow-through): no arrival braking.
+	local carrot = false
+	local clearing = false
 
 	if match.phase ~= "playing" then
 		setMode(bot, "home")
@@ -952,9 +1101,15 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 		if match.phase == "kickoff" then
 			-- Read where the opponent parks for the serve.
 			bot.kickoffOppX, bot.kickoffOppZ = oppX, oppZ
-			tx, tz = homePosition(bot, cfg, px, pz)
+			if match.serveSide == side then
+				-- Serving: stand on a clean runway straight behind the held
+				-- puck (never inside its contact radius), ready for one stroke.
+				tx, tz = px, pz + contact + SERVE_RUNWAY
+			else
+				tx, tz = settledHome(bot, mx, mz, homePosition(bot, cfg, px, pz))
+			end
 		else
-			tx, tz = homePosition(bot, cfg, 0, -halfL)
+			tx, tz = settledHome(bot, mx, mz, homePosition(bot, cfg, 0, -halfL))
 		end
 	else
 		if pz < 0 then
@@ -968,7 +1123,11 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 		bot.prevPuckZ = pz
 
 		local centerDead = math.abs(pz) <= cfg.puckRadius and speed < 3
-		local deadOnMyHalf = pz > 0 and speed < p.deadPuckSpeed
+		-- A puck rolling at the goal in front of the mallet is not dead: meet
+		-- it from the front (intercept) instead of orbiting behind it, which
+		-- would back the mallet into its own crease.
+		local rollingAtGoal = pvz > ROLLER_SPEED and pz < mz
+		local deadOnMyHalf = pz > 0 and speed < p.deadPuckSpeed and not rollingAtGoal
 		local behindMallet = pz > 0 and pz > mz - 0.2
 		-- Positional discipline: a live puck rattling in a side corner is no
 		-- threat, so a corner-holder keeps its crease and lets it come out
@@ -994,14 +1153,16 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 			local step = p.trapSpeed * dt
 			tx, tz = mx + bot.pullDX * step, mz + bot.pullDZ * step
 			speedCap = math.max(p.trapSpeed / cfg.maxMalletStrikeSpeed, 0.05)
+			carrot = true
 		elseif bot.commitTimer > 0 and not struck and p.commitTime > 0 then
 			-- Post-strike commitment: forward follow-through, no reads.
 			setMode(bot, "commit")
 			tx, tz = mx, mz - 0.6
 			speedCap = math.min(speedCap, 0.35)
+			carrot = true
 		elseif trapReady then
 			setMode(bot, "trap")
-			local lx, _, sx, sz, svx, svz, t0 = pathToLine(cfg, px, pz, pvx, pvz, trapLine, readBank)
+			local lx, _, sx, sz, svx, svz, t0 = pathToLine(cfg, px, pz, pvx, pvz, trapLine, readBank, misread)
 			local legSpeed = math.sqrt(svx * svx + svz * svz)
 			local ux, uz = svx / legSpeed, svz / legSpeed
 			-- Distance along the final leg from its start to the mallet, minus contact.
@@ -1015,17 +1176,26 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 				local step = p.trapSpeed * dt
 				tx, tz = mx + ux * step, mz + uz * step
 				speedCap = math.max(p.trapSpeed / cfg.maxMalletStrikeSpeed, 0.05)
+				carrot = true
 			else
 				-- Line up on the (bank-read) shot path at the trap line.
 				tx, tz = lx + bot.interceptJitter, trapLine
 			end
 		elseif (centerDead or deadOnMyHalf or behindMallet) and not holdCorner then
+			clearing = true
 			if bot.mode ~= "clear" and bot.mode ~= "bait" and bot.mode ~= "snap" then
 				bot.lockTimer = 0 -- fresh possession: fresh aim
+				rerollJitter(bot)
 			end
 			setMode(bot, if bot.baitTimer > 0 then "bait" else "clear")
-			-- Lead a slow puck slightly.
-			local lpx, lpz = px + pvx * 0.08, pz + pvz * 0.08
+			-- Lead the puck: slightly when slow, by the rough time to reach it
+			-- when rolling, so a drive meets it instead of sliding after it.
+			local lead = 0.08
+			if speed >= SETTLE_MAX_SPEED then
+				local reachSpeed = math.max(math.min(p.clearSpeedScale, p.speedScale) * cfg.maxMalletStrikeSpeed, 1)
+				lead = math.clamp(math.sqrt((mx - px) ^ 2 + (mz - pz) ^ 2) / reachSpeed, 0.08, ROLL_LEAD_MAX)
+			end
+			local lpx, lpz = px + pvx * lead, pz + pvz * lead
 			local dx: number, dz: number, bank: boolean
 			if bot.lockTimer > 0 and stagingOk(cfg, lpx, lpz, bot.lockDX, bot.lockDZ) then
 				dx, dz, bank = bot.lockDX, bot.lockDZ, bot.lastShotBank
@@ -1043,7 +1213,9 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 
 			-- Deadlock breaker: a puck that stays dead while this bot works it
 			-- (a 50/50 squeeze, a jammed corner) gets a fresh seeded angle.
-			if speed < 1 and bot.baitTimer <= 0 then
+			-- Travel time to reach a far dead puck does not count.
+			local working = (mx - lpx) ^ 2 + (mz - lpz) ^ 2 < (stage + RUNWAY_MAX + 0.6) ^ 2
+			if speed < 1 and bot.baitTimer <= 0 and bot.waitTimer <= 0 and working then
 				bot.stuckTimer += dt
 				if bot.stuckTimer > STUCK_SEC then
 					bot.stuckTimer = 0
@@ -1072,7 +1244,7 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 				and pz > contact
 				and speed < BAIT_MAX_SPEED
 			if bot.baitTimer > 0 then
-				local far = (mx - lpx) ^ 2 + (mz - lpz) ^ 2 > (stage + 1.2) ^ 2
+				local far = (mx - lpx) ^ 2 + (mz - lpz) ^ 2 > (stage + BAIT_SHADOW + BAIT_RANGE) ^ 2
 				if not baitable or far then
 					-- Puck left range: abort, never stall.
 					bot.baitTimer = 0
@@ -1098,18 +1270,19 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 			local svx, svz = mallet.strikeVX, mallet.strikeVZ * flip
 			local approach = svx * dx + svz * dz
 			local slip = (svx - pvx) * -dz + (svz - pvz) * dx
-			tx, tz, striking, staged = clearPuck(bot, cfg, lpx, lpz, mx, mz, dx, dz, approach, slip)
+			tx, tz, striking, staged = clearPuck(bot, cfg, lpx, lpz, mx, mz, dx, dz, approach, slip, speed, dt)
 			if bot.waitTimer > 0 then
-				-- Hesitate on the staging point, clear of the puck.
-				tx, tz = lpx - dx * (stage + 0.6), lpz - dz * (stage + 0.6)
+				-- Hesitate on the wind-up point, clear of the puck and ready.
+				tx, tz = windupPoint(bot, cfg, lpx, lpz, dx, dz)
 			elseif bot.baitTimer > 0 then
-				-- Shadow the puck from the staging point.
-				tx, tz = lpx - dx * stage, lpz - dz * stage
+				-- Shadow the puck from a step behind the staging point (room
+				-- to swing), never hugging it.
+				tx, tz = lpx - dx * (stage + BAIT_SHADOW), lpz - dz * (stage + BAIT_SHADOW)
 			elseif baitable and bot.baitCooldown <= 0 and staged then
 				bot.baitTimer = p.baitTime
 				bot.baitOppX = oppX
 				setMode(bot, "bait")
-				tx, tz = lpx - dx * stage, lpz - dz * stage
+				tx, tz = lpx - dx * (stage + BAIT_SHADOW), lpz - dz * (stage + BAIT_SHADOW)
 			elseif striking then
 				drivingThrough = true
 				speedCap = math.min(speedCap, p.clearSpeedScale)
@@ -1117,7 +1290,7 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 		elseif pvz > 1 and pz > -halfL * 0.6 then
 			setMode(bot, "intercept")
 			local lineZ = halfL - p.interceptDepth
-			local lx, _, sx, sz, svx, svz, t0 = pathToLine(cfg, px, pz, pvx, pvz, lineZ, readBank)
+			local lx, _, sx, sz, svx, svz, t0 = pathToLine(cfg, px, pz, pvx, pvz, lineZ, readBank, misread)
 			local timeToMallet = t0 + math.max((mz - contact - sz) / svz, 0)
 			if timeToMallet <= p.jabLeadTime then
 				-- Jab forward to meet the puck.
@@ -1125,13 +1298,20 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 				-- Overcommitters lunge at where they guess the puck is going.
 				tx, tz = hitX + svx * p.interceptOverlead + bot.interceptJitter * 0.5, mz - p.strikeReach
 				speedCap = math.min(speedCap, p.jabSpeedScale)
+				carrot = true
 			else
 				local ix = lx + svx * p.interceptOverlead + bot.interceptJitter
 				tx, tz = ix, lineZ
 			end
 		else
 			setMode(bot, "home")
-			tx, tz = homePosition(bot, cfg, px, pz)
+			tx, tz = settledHome(bot, mx, mz, homePosition(bot, cfg, px, pz))
+		end
+		if not clearing and bot.baitTimer > 0 then
+			-- Left the possession mid-bait (trap, intercept, ...): the bait is
+			-- over, so it can never resume later as a fresh one.
+			bot.baitTimer = 0
+			bot.baitCooldown = p.baitCooldown
 		end
 	end
 
@@ -1142,16 +1322,45 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 		speedCap = math.min(speedCap, p.recoverSpeedScale)
 	end
 
-	-- Cap the bot's movement speed.
-	local maxStep = speedCap * cfg.maxMalletStrikeSpeed * dt
+	-- Hand inertia: steer the hand's velocity toward the plan at most
+	-- p.accel * dt per tick. Positioning brakes smoothly into its spot (the
+	-- exact discrete-time stopping speed for that distance, so the last tick
+	-- sheds at most accel * dt); strikes, jabs and pullbacks never brake.
+	local maxSpeed = speedCap * cfg.maxMalletStrikeSpeed
 	local dx, dz = tx - mx, tz - mz
 	local dist = math.sqrt(dx * dx + dz * dz)
-	if dist > maxStep and dist > 1e-9 then
-		tx = mx + dx / dist * maxStep
-		tz = mz + dz / dist * maxStep
+	local wantVX, wantVZ = 0, 0
+	if dist > 1e-9 then
+		local half = p.accel * dt * 0.5
+		local stopping = math.sqrt(2 * p.accel * dist + half * half) - half
+		local want = if drivingThrough or carrot then maxSpeed else math.min(maxSpeed, stopping)
+		wantVX, wantVZ = dx / dist * want, dz / dist * want
+	end
+	local ax, az = wantVX - bot.vx, wantVZ - bot.vz
+	local dv = math.sqrt(ax * ax + az * az)
+	local maxDv = p.accel * dt
+	if dv > maxDv then
+		ax, az = ax / dv * maxDv, az / dv * maxDv
+	end
+	local vx, vz = bot.vx + ax, bot.vz + az
+	-- Never faster than the profile's legal speed.
+	local legal = p.speedScale * cfg.maxMalletStrikeSpeed
+	local vLen = math.sqrt(vx * vx + vz * vz)
+	if vLen > legal then
+		vx, vz = vx / vLen * legal, vz / vLen * legal
+	end
+	local nx, nz = mx + vx * dt, mz + vz * dt
+	if not (drivingThrough or carrot) and vLen * dt >= dist then
+		-- Arrived: settle exactly on the spot instead of overshooting it.
+		nx, nz = tx, tz
+	end
+	nx, nz = clampLocal(cfg, nx, nz)
+	if dt > 0 then
+		-- The hand's velocity is what it actually commanded (walls, arrival).
+		bot.vx, bot.vz = (nx - mx) / dt, (nz - mz) / dt
 	end
 
-	return { mode = "direct", targetX = tx, targetZ = tz * flip }
+	return { mode = "direct", targetX = nx, targetZ = nz * flip }
 end
 
 return BotBrain
