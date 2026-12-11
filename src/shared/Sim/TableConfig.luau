@@ -30,10 +30,8 @@ export type Config = {
 	-- Restitution / transfer
 	wallRestitution: number,
 	pocketRestitution: number,
-	malletBlockRestitution: number,
-	malletDriveRestitution: number,
-	blockApproachSpeed: number,
-	driveRampSpeed: number,
+	-- Single linear hard-plastic restitution for every mallet impact.
+	malletRestitution: number,
 	malletTangentialTransfer: number,
 
 	-- Exponential surface drag coefficient (1/s): v *= exp(-surfaceDrag * dt)
@@ -42,6 +40,9 @@ export type Config = {
 	-- Integration
 	substepDt: number,
 	velocityWindowSec: number,
+	-- After a mallet hit banks off a rail, that mallet's follow-through cannot
+	-- re-trap the puck for this long.
+	railGraceSec: number,
 
 	-- Hard-blocker pinch: bounded tangential puck slide along a wall
 	pinchMinSpeed: number,
@@ -70,22 +71,22 @@ local config: Config = {
 	malletHeight = 0.45,
 	malletHandleHeight = 0.7,
 
-	maxPuckSpeed = 64, -- hardest real-table slap shots
-	maxMalletMoveSpeed = 110, -- mallet tracks the finger/cursor with no visible lag
-	maxMalletStrikeSpeed = 54, -- full-arm swing: the most a mallet can transfer into the puck
+	maxPuckSpeed = 66, -- hardest real-table slap shots
+	maxMalletMoveSpeed = 100, -- mallet tracks the finger/cursor with no visible lag
+	maxMalletStrikeSpeed = 42, -- full-arm swing: the most a mallet can transfer into the puck
 
 	wallRestitution = 0.88, -- lively rails so bank shots hold speed
 	pocketRestitution = 0.15, -- goal pocket back wall swallows the puck
-	malletBlockRestitution = 0.38, -- still/retreating mallet absorbs fast shots
-	malletDriveRestitution = 0.5, -- active forward swing; no speed doubling on follow-through
-	blockApproachSpeed = 1.5, -- mallet normal speed at/below which block restitution applies
-	driveRampSpeed = 10, -- extra approach speed over which restitution blends to drive
+	-- vnOut = vMallet + e * (vMallet - vPuck): a still block returns a 50 shot at
+	-- ~32, a retreating mallet traps it, 15/28/42 swings leave at ~25/~46/cap.
+	malletRestitution = 0.64,
 	malletTangentialTransfer = 0.14, -- subtle diagonal cut-shot transfer
 
 	surfaceDrag = 0.18, -- crisp glide without runaway chains
 
 	substepDt = 1 / 120,
-	velocityWindowSec = 0.025, -- just bridges ~60Hz touch gaps without diluting flicks with rest frames
+	velocityWindowSec = 0.020, -- exactly 2 substeps = one 60Hz frame: no 60-in-120Hz sawtooth
+	railGraceSec = 0.045,
 
 	pinchMinSpeed = 3,
 	pinchMaxSpeed = 18,

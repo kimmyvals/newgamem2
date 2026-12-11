@@ -7,7 +7,9 @@
 	All reasoning happens in a "local" frame where the bot defends the +Z goal
 	(side 1 layout); side 2 mirrors z. Output is a direct-mode MalletInput
 	whose target is capped to profile.speedScale * maxMalletStrikeSpeed
-	(not the much higher free-tracking maxMalletMoveSpeed).
+	(not the much higher free-tracking maxMalletMoveSpeed); the drive through
+	the puck on a clear/serve and the intercept jab use their own lower caps,
+	so routine clears leave at a fair speed while positioning stays quick.
 
 	Behaviors (priority order while playing):
 	  1. Clear: dead/center puck, or puck behind the mallet (own-goal
@@ -39,6 +41,7 @@ export type BotProfile = {
 	jabLeadTime: number, -- seconds before an intercept to jab forward
 	reactionTime: number, -- seconds of delay on the puck state used for reads
 	jabSpeedScale: number, -- speed cap (fraction of maxMalletStrikeSpeed) for intercept jabs
+	clearSpeedScale: number, -- speed cap (fraction of maxMalletStrikeSpeed) driving through a clear/serve
 }
 
 export type Bot = {
@@ -61,7 +64,7 @@ type MatchState = MatchRules.MatchState
 
 local MEDIUM: BotProfile = table.freeze({
 	name = "Medium",
-	speedScale = 0.76,
+	speedScale = 0.95,
 	homeDepth = 3.0,
 	arcMaxAngle = 0.85,
 	aimVariance = 1.1,
@@ -70,7 +73,8 @@ local MEDIUM: BotProfile = table.freeze({
 	strikeReach = 2.4,
 	jabLeadTime = 0.06,
 	reactionTime = 0.12,
-	jabSpeedScale = 0.4,
+	jabSpeedScale = 0.28,
+	clearSpeedScale = 0.62,
 })
 
 local LCG_MOD = 2147483647
@@ -200,8 +204,17 @@ local function chooseShot(bot: Bot, cfg: Config, px: number, pz: number, oppX: n
 	return normalize(-px, -1, 0, -1)
 end
 
--- Get behind the puck along the shot line, routing around it, then drive through.
-local function clearPuck(bot: Bot, cfg: Config, px: number, pz: number, mx: number, mz: number, oppX: number): (number, number)
+-- Get behind the puck along the shot line, routing around it, then drive
+-- through. The third return is true while driving through the puck.
+local function clearPuck(
+	bot: Bot,
+	cfg: Config,
+	px: number,
+	pz: number,
+	mx: number,
+	mz: number,
+	oppX: number
+): (number, number, boolean)
 	local contact = cfg.puckRadius + cfg.malletRadius
 	local stage = contact + BEHIND_GAP
 	local dx, dz = chooseShot(bot, cfg, px, pz, oppX)
@@ -212,7 +225,7 @@ local function clearPuck(bot: Bot, cfg: Config, px: number, pz: number, mx: numb
 
 	if behind > contact * 0.6 and math.abs(lateral) < ALIGN_TOLERANCE then
 		local reach = bot.profile.strikeReach
-		return px + dx * reach, pz + dz * reach
+		return px + dx * reach, pz + dz * reach, true
 	end
 
 	local bx, bz = px - dx * stage, pz - dz * stage
@@ -240,7 +253,7 @@ local function clearPuck(bot: Bot, cfg: Config, px: number, pz: number, mx: numb
 				local a = curAngle + s * math.min(math.abs(delta), ORBIT_STEP)
 				local ox, oz = px + math.cos(a) * ringR, pz + math.sin(a) * ringR
 				if reachable(cfg, ox, oz) then
-					return ox, oz
+					return ox, oz, false
 				end
 			end
 		end
@@ -251,9 +264,9 @@ local function clearPuck(bot: Bot, cfg: Config, px: number, pz: number, mx: numb
 			wx = px - perpX * side * (contact + 0.6) - dx * 0.3
 			wz = pz - perpZ * side * (contact + 0.6) - dz * 0.3
 		end
-		return wx, wz
+		return wx, wz, false
 	end
-	return bx, bz
+	return bx, bz, false
 end
 
 -- Record the live puck state and return the one reactionTime ago.
@@ -308,7 +321,11 @@ function BotBrain.computeInput(bot: Bot, sim: SimState, match: MatchState, side:
 		if centerDead or deadOnMyHalf or behindMallet then
 			setMode(bot, "clear")
 			-- Lead a slow puck slightly.
-			tx, tz = clearPuck(bot, cfg, px + pvx * 0.08, pz + pvz * 0.08, mx, mz, oppX)
+			local striking
+			tx, tz, striking = clearPuck(bot, cfg, px + pvx * 0.08, pz + pvz * 0.08, mx, mz, oppX)
+			if striking then
+				speedCap = math.min(speedCap, profile.clearSpeedScale)
+			end
 		elseif pvz > 1 and pz > -halfL * 0.6 then
 			setMode(bot, "intercept")
 			local lineZ = halfL - profile.homeDepth

@@ -1,7 +1,10 @@
 --!strict
 -- Fixed-timestep driver: accumulates PreRender frame time (clamped to 0.05s),
 -- steps MatchRules (player input vs BotBrain) at config.substepDt, and renders
--- interpolated positions. Snaps interpolation whenever the sim teleports
+-- interpolated positions. The player's input is sampled once per frame and its
+-- target motion is spread evenly over that frame's substeps, so a 60Hz touch
+-- never moves the mallet at double speed on one substep and not at all on the
+-- next. Snaps interpolation whenever the sim teleports
 -- (serve reset / rematch) so nothing streaks across the table. Interpolation
 -- never draws an overlap: if the most recent substep had a mallet hit, or the
 -- interpolated puck would overlap an interpolated mallet, the exact post-substep
@@ -20,6 +23,7 @@ local TableView = require(script.Parent.TableView)
 type MatchState = MatchRules.MatchState
 type MatchEvent = MatchRules.MatchEvent
 type SimEvent = TableSim.SimEvent
+type MalletInput = TableSim.MalletInput
 
 export type Options = {
 	match: MatchState,
@@ -70,6 +74,39 @@ function LocalRunner.start(options: Options): Runner
 	end
 	snapshot()
 
+	-- Player target at the end of the previous frame: the start of this frame's
+	-- spread. Resynced to the mallet on teleports and when input (re)starts.
+	local prevTargetX, prevTargetZ = state.mallets[1].x, state.mallets[1].z
+	local hadInput = false
+	local function resyncTarget()
+		prevTargetX, prevTargetZ = state.mallets[1].x, state.mallets[1].z
+	end
+
+	-- This frame's spread: substep i (> spreadFrom) targets
+	-- lerp(start, end, (i - spreadFrom) / (steps - spreadFrom)).
+	local startX, startZ, endX, endZ, spreadFrom = 0, 0, 0, 0, 0
+	local function beginSpread(p1Input: MalletInput?, from: number): boolean
+		if p1Input == nil then
+			hadInput = false
+			return false
+		end
+		if not hadInput then
+			resyncTarget()
+		end
+		hadInput = true
+		if p1Input.mode == "direct" then
+			local x, z = TableSim.clampMalletTarget(state, 1, p1Input.targetX, p1Input.targetZ)
+			if x == x and z == z then
+				startX, startZ = prevTargetX, prevTargetZ
+				endX, endZ = x, z
+				prevTargetX, prevTargetZ = x, z
+				spreadFrom = from
+				return true
+			end
+		end
+		return false
+	end
+
 	local frameSimEvents: { SimEvent } = {}
 	local frameMatchEvents: { MatchEvent } = {}
 	-- Whether the most recent substep emitted a "malletHit".
@@ -102,12 +139,25 @@ function LocalRunner.start(options: Options): Runner
 		if state.teleportCount ~= seenTeleport then
 			seenTeleport = state.teleportCount
 			snapshot()
+			resyncTarget()
 		end
 
-		while accumulator >= substepDt do
+		local steps = math.floor(accumulator / substepDt)
+		local p1Input: MalletInput? = nil
+		local spread = false
+		if steps > 0 then
+			p1Input = input.getInput()
+			spread = beginSpread(p1Input, 0)
+		end
+		for i = 1, steps do
 			snapshot()
 			local botInput = BotBrain.computeInput(bot, state, match, BOT_SIDE, substepDt)
-			local simEvents, matchEvents = MatchRules.step(match, input.getInput(), botInput, substepDt)
+			local stepInput = p1Input
+			if spread then
+				local t = (i - spreadFrom) / (steps - spreadFrom)
+				stepInput = { mode = "direct", targetX = lerp(startX, endX, t), targetZ = lerp(startZ, endZ, t) }
+			end
+			local simEvents, matchEvents = MatchRules.step(match, stepInput, botInput, substepDt)
 			lastSubstepHit = false
 			for _, event in simEvents do
 				table.insert(frameSimEvents, event)
@@ -122,8 +172,15 @@ function LocalRunner.start(options: Options): Runner
 				end
 			end
 			if state.teleportCount ~= seenTeleport then
+				-- Serve/rematch mid-frame: restart the spread from the reset
+				-- mallet with fresh input (getInput drops stale taps on teleport).
 				seenTeleport = state.teleportCount
 				snapshot()
+				resyncTarget()
+				if i < steps then
+					p1Input = input.getInput()
+					spread = beginSpread(p1Input, i)
+				end
 			end
 			accumulator -= substepDt
 		end
